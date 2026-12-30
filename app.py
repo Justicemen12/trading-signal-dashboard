@@ -1,5 +1,5 @@
 """
-Regulated Market Trading Signal Dashboard — Limit-Only 3-TF Engine + Adaptive Brain
+Regulated Market Trading Signal Dashboard — Limit-Only 3-TF Engine + Adaptive Brain + FOMC Advantage
 Markets : Major Forex (EUR/USD, GBP/USD), Commodities (XAUUSD, USOIL), Indices (DE30)
 Feeds   : Free Twelve Data API (Real Spot FX, Gold, Oil + Economic Calendar)
         + Yahoo Finance live regulated fallback (incl. Xetra DE30 ^GDAXI)
@@ -7,13 +7,16 @@ Feeds   : Free Twelve Data API (Real Spot FX, Gold, Oil + Economic Calendar)
 Brain   : Auto-learns from SL hits (fault classification + per-asset threshold adjustment)
         + Session pattern memory (tracks win/loss rate per session per asset)
         + High-impact news blackout (blocks new limits during volatile events)
+        + THREE-PHASE FOMC ADVANTAGE ENGINE (Pre-Sniper → Blackout → Post-Momentum)
 Scoring : 1H Macro Trend (50) + 15M Momentum/Zone (30) + 3M Entry Trigger (20) = 100
 Rules   : - Signals ONLY when ALL 3 timeframes align AND Total Score >= adaptive gate
         - Generates LIMIT TRADES ONLY (BUY LIMIT / SELL LIMIT at 3M FVG/OB)
         - Tracks every generated trade per pair (Limit Fill -> TP1 ✓ / TP2 ✓ / SL ✕)
+        - Auto-archives TP2 wins; tags stale/unfilled signals with ⚠ warning
         - Strict Anti-Spam Lock per pair while a trade is open + post-close cooldown
 Risk    : Hard-capped Stop Loss <= 2.00% of Total Account Capital
         - ATR-Capped SL to prevent unrecoverable gambling-like losses
+        - FOMC Phase 3 applies 2x ATR SL + reduced size to keep dollar risk at exactly 2%
         - Auto-rejects trades where safe lot size rounds to 0.00
 """
 from __future__ import annotations
@@ -40,22 +43,29 @@ BASE_MIN_SIGNAL_SCORE = 70
 WEIGHT_1H_MAX, WEIGHT_15M_MAX, WEIGHT_3M_MAX = 50, 30, 20
 MIN_1H_ALIGN, MIN_15M_ALIGN, MIN_3M_ALIGN = 25, 15, 10
 PENDING_LIMIT_EXPIRY_SEC = 4 * 3600
+STALE_PENDING_SEC = 2 * 3600
+STALE_ACTIVE_SEC = 6 * 3600
 DISCLAIMER_TEXT = "For educational purposes on regulated markets only. No synthetic/OTC pairs."
 JOURNAL_FILE = Path(__file__).with_name("trade_journal.json")
 ADAPTIVE_MEMORY_FILE = Path(__file__).with_name("adaptive_memory.json")
-NEWS_BLACKOUT_MINUTES = 60  # Block new signals this many minutes before/after high-impact news
+NEWS_BLACKOUT_MINUTES = 60
+
+# FOMC Three-Phase Timing (minutes relative to event timestamp)
+FOMC_PRE_SNIPER_MIN = 30     # Start pre-sniper phase 30 min before FOMC
+FOMC_BLACKOUT_PRE_MIN = 15   # Full blackout starts 15 min before
+FOMC_BLACKOUT_POST_MIN = 15  # Full blackout ends 15 min after
+FOMC_MOMENTUM_WINDOW_MIN = 60  # Post-momentum capture window after blackout ends
 
 FORBIDDEN_KEYWORDS = (
     "OTC ", "SYNTHETIC ", "VOLATILITY ", "BOOM ", "CRASH ",
     "STEP INDEX ", "JUMP ", "R_10 ", "R_25 ", "R_50 ", "R_75 ", "R_100 ", "DERIV ", "BINARY ",
 )
 
-# UTC-based session windows for pattern tracking
 SESSION_WINDOWS = {
-    "ASIAN":       (0, 8),     # 00:00–08:00 UTC
-    "LONDON":      (7, 16),    # 07:00–16:00 UTC
-    "NY":          (12, 21),   # 12:00–21:00 UTC
-    "LDN_NY_OVERLAP": (12, 16),  # 12:00–16:00 UTC (highest liquidity)
+    "ASIAN":          (0, 8),
+    "LONDON":         (7, 16),
+    "NY":             (12, 21),
+    "LDN_NY_OVERLAP": (12, 16),
 }
 
 
@@ -71,27 +81,27 @@ ASSET_SPECS: Dict[str, AssetSpec] = {
     "EUR/USD": AssetSpec(
         "EUR/USD", "Major Forex", "Regulated Interbank FX", "EUR/USD", "EURUSD=X",
         5, "pips", 0.0001, 10.0, "Standard Lots", 0.6, 12.0, 45.0, 1.5,
-        "Twelve Data real-time interbank FX matches MT5 tightly (typically within 0.5–2 pips).",
+        "Twelve Data real-time interbank FX matches MT5 tightly.",
     ),
     "GBP/USD": AssetSpec(
         "GBP/USD", "Major Forex", "Regulated Interbank FX", "GBP/USD", "GBPUSD=X",
         5, "pips", 0.0001, 10.0, "Standard Lots", 0.9, 14.0, 50.0, 2.0,
-        "Twelve Data real-time interbank FX matches MT5 tightly (typically within 0.5–3 pips).",
+        "Twelve Data real-time interbank FX matches MT5 tightly.",
     ),
     "XAUUSD": AssetSpec(
         "XAUUSD", "Commodities", "Spot Gold / CME Regulated", "XAU/USD", "GC=F",
         2, "pts ($1)", 1.0, 100.0, "Standard Lots (100 oz)", 0.25, 5.0, 26.0, 0.8,
-        "With Twelve Data API, XAUUSD streams real Spot Gold (XAU/USD) matching MT5 closely; fallback uses COMEX Gold Futures (GC=F).",
+        "Twelve Data streams real Spot Gold; fallback uses COMEX Futures.",
     ),
     "USOIL": AssetSpec(
         "USOIL", "Commodities", "Spot WTI / NYMEX Regulated", "WTI/USD", "CL=F",
         2, "ticks ($0.01)", 0.01, 10.0, "Standard Lots (1,000 bbl)", 3.0, 28.0, 130.0, 3.0,
-        "With Twelve Data API, USOIL streams real Spot WTI Crude (WTI/USD); fallback uses NYMEX WTI Futures (CL=F).",
+        "Twelve Data streams real Spot WTI; fallback uses NYMEX Futures.",
     ),
     "DE30": AssetSpec(
         "DE30", "Indices", "Xetra / Frankfurt Regulated DAX", None, "^GDAXI",
         1, "index pts", 1.0, 25.0, "Contracts", 1.2, 22.0, 100.0, 2.5,
-        "Streams regulated Xetra Cash DAX (^GDAXI) — cash session pauses overnight while some MT5 CFDs quote futures-adjusted prices.",
+        "Streams regulated Xetra Cash DAX (^GDAXI).",
     ),
 }
 
@@ -110,10 +120,111 @@ def validate_regulated_market(symbol: str) -> Tuple[bool, str]:
 
 
 # -----------------------------------------------------------------------------
-# 2. ADAPTIVE BRAIN: NEWS, FAULT LEARNING & SESSION PATTERNS
+# 2. FOMC THREE-PHASE ENGINE
 # -----------------------------------------------------------------------------
-def _get_current_session() -> str:
-    """Returns the current UTC trading session name."""
+class FOMCPhase:
+    NORMAL = "NORMAL"
+    PRE_SNIPER = "PRE_FOMC_SNIPER"
+    BLACKOUT = "FOMC_BLACKOUT"
+    POST_MOMENTUM = "POST_FOMC_MOMENTUM"
+
+
+def _parse_fomc_datetime(date_str: str) -> Optional[datetime]:
+    """Parse Twelve Data economic calendar date string to UTC datetime."""
+    try:
+        return datetime.strptime(date_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        return None
+
+
+def get_fomc_phase(api_key: str) -> Tuple[str, str, Optional[datetime]]:
+    """
+    Determines current FOMC phase. Returns (phase, description, next_event_time).
+    Falls back to NORMAL if no API key or no upcoming FOMC found.
+    """
+    if not api_key:
+        return FOMCPhase.NORMAL, "No API key — FOMC engine disabled", None
+    try:
+        url = (
+            f"https://api.twelvedata.com/economic_calendar?"
+            f"apikey={urllib.parse.quote(api_key)}&country=US"
+            f"&importance=high&limit=20"
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if "events" not in data:
+            return FOMCPhase.NORMAL, "No FOMC events found", None
+
+        now = datetime.now(timezone.utc)
+        fomc_event = None
+        for event in data["events"]:
+            title = event.get("title", "").upper()
+            if "FOMC" in title or "FEDERAL FUNDS RATE" in title or "INTEREST RATE DECISION" in title:
+                evt_time = _parse_fomc_datetime(event.get("date", ""))
+                if evt_time and abs((evt_time - now).total_seconds()) < (FOMC_MOMENTUM_WINDOW_MIN + FOMC_BLACKOUT_POST_MIN + FOMC_BLACKOUT_PRE_MIN + FOMC_PRE_SNIPER_MIN) * 60:
+                    fomc_event = evt_time
+                    break
+
+        if fomc_event is None:
+            return FOMCPhase.NORMAL, "✅ No FOMC in active window", None
+
+        delta_sec = (fomc_event - now).total_seconds()
+        delta_min = delta_sec / 60.0
+
+        # Phase 2: Full Blackout (-15 min to +15 min)
+        if -FOMC_BLACKOUT_POST_MIN <= delta_min <= FOMC_BLACKOUT_PRE_MIN:
+            return FOMCPhase.BLACKOUT, f"🔴 FOMC BLACKOUT: Rate decision {'in' if delta_min > 0 else ''}{abs(int(delta_min))}m — ALL signals paused", fomc_event
+
+        # Phase 1: Pre-FOMC Sniper (-45 min to -15 min)
+        if -(FOMC_PRE_SNIPER_MIN + FOMC_BLACKOUT_PRE_MIN) <= delta_min < -FOMC_BLACKOUT_PRE_MIN:
+            mins_until = abs(int(delta_min))
+            return FOMCPhase.PRE_SNIPER, f"🎯 PRE-FOMC SNIPER: {mins_until}m until blackout — widened buffers, max 1 pair", fomc_event
+
+        # Phase 3: Post-FOMC Momentum (+15 min to +75 min)
+        if FOMC_BLACKOUT_POST_MIN < delta_min <= (FOMC_BLACKOUT_POST_MIN + FOMC_MOMENTUM_WINDOW_MIN):
+            mins_elapsed = int(delta_min) - FOMC_BLACKOUT_POST_MIN
+            return FOMCPhase.POST_MOMENTUM, f"📈 POST-FOMC MOMENTUM: {mins_elapsed}m since release — lowered gate, 2× ATR SL", fomc_event
+
+        return FOMCPhase.NORMAL, f"Next FOMC: {fomc_event.strftime('%b %d %H:%M UTC')}", fomc_event
+
+    except Exception as exc:
+        return FOMCPhase.NORMAL, f"FOMC check failed ({exc})", None
+
+
+def get_fomc_sl_multiplier(phase: str) -> float:
+    """Returns ATR multiplier for SL calculation based on FOMC phase."""
+    if phase == FOMCPhase.PRE_SNIPER:
+        return 1.0   # Tighter SL pre-release
+    if phase == FOMCPhase.POST_MOMENTUM:
+        return 2.0   # Wider SL post-release to survive volatility
+    return 1.5       # Normal ATR cap
+
+
+def get_fomc_gate_adjustment(phase: str) -> int:
+    """Returns score threshold adjustment for FOMC phase."""
+    if phase == FOMCPhase.POST_MOMENTUM:
+        return -5    # Lower gate to catch post-FOMC trend
+    if phase == FOMCPhase.PRE_SNIPER:
+        return 5     # Higher gate pre-FOMC (only best setups)
+    return 0
+
+
+def get_fomc_max_concurrent(phase: str) -> int:
+    """Returns max concurrent open pairs during FOMC phases."""
+    if phase == FOMCPhase.PRE_SNIPER:
+        return 1     # Only one pre-FOMC sniper trade
+    if phase == FOMCPhase.POST_MOMENTUM:
+        return 2     # Slightly conservative post-release
+    return 3         # Normal
+
+
+# -----------------------------------------------------------------------------
+# 3. ADAPTIVE BRAIN: NEWS, FAULT LEARNING & SESSION PATTERNS
+# -----------------------------------------------------------------------------
+def _get_current_session(fomc_phase: str = FOMCPhase.NORMAL) -> str:
+    if fomc_phase != FOMCPhase.NORMAL:
+        return "FOMC_SESSION"
     hour = datetime.now(timezone.utc).hour
     for name, (start, end) in SESSION_WINDOWS.items():
         if start <= hour < end:
@@ -128,9 +239,9 @@ def load_adaptive_memory() -> Dict:
     except Exception:
         pass
     return {
-        "asset_thresholds": {},      # {asset: adjusted_min_score}
-        "session_stats": {},         # {asset: {session: {"wins": n, "losses": n}}}
-        "fault_history": [],         # [{ts, asset, fault_type, details}]
+        "asset_thresholds": {},
+        "session_stats": {},
+        "fault_history": [],
         "last_news_check_ts": 0,
     }
 
@@ -142,63 +253,49 @@ def save_adaptive_memory(mem: Dict) -> None:
         pass
 
 
-def get_adaptive_threshold(asset: str, mem: Dict) -> int:
-    """Returns the dynamically adjusted minimum score for an asset."""
-    return mem.get("asset_thresholds", {}).get(asset, BASE_MIN_SIGNAL_SCORE)
+def get_adaptive_threshold(asset: str, mem: Dict, fomc_phase: str = FOMCPhase.NORMAL) -> int:
+    base = mem.get("asset_thresholds", {}).get(asset, BASE_MIN_SIGNAL_SCORE)
+    adj = get_fomc_gate_adjustment(fomc_phase)
+    return max(50, min(95, base + adj))
 
 
-def classify_fault(trade: Dict, snap: Optional[MarketSnapshot]) -> str:
-    """Analyzes a losing trade to determine the root cause."""
+def classify_fault(trade: Dict, snap: Optional[MarketSnapshot], fomc_phase: str) -> str:
     if snap is None:
         return "UNKNOWN"
-    atr = snap.atr_15m if hasattr(snap, 'atr_15m') else 0
+    atr = getattr(snap, 'atr_15m', 0)
     adx = snap.adx_1h
-    session = _get_current_session()
+    session = _get_current_session(fomc_phase)
 
-    # Fault 1: News Spike (price moved >3x ATR in single candle after entry)
+    if fomc_phase != FOMCPhase.NORMAL:
+        return "FOMC_VOLATILITY"
+
     if atr > 0 and snap.candle_high and snap.candle_low:
         candle_range = snap.candle_high - snap.candle_low
         if candle_range > atr * 3:
             return "NEWS_SPIKE"
-
-    # Fault 2: Choppy Market (ADX < 18)
     if adx < 18:
         return "CHOPPY_MARKET"
-
-    # Fault 3: Wrong Session (historically bad session for this asset)
     stats = mem.get("session_stats", {}).get(trade.get("asset", ""), {}).get(session, {})
     if stats.get("losses", 0) > stats.get("wins", 0) + 2:
         return "BAD_SESSION"
-
     return "STRUCTURAL_BREAKDOWN"
 
 
-def update_brain_on_loss(trade: Dict, snap: Optional[MarketSnapshot], mem: Dict) -> str:
-    """Updates adaptive memory after a stop-loss hit. Returns fault description."""
-    fault = classify_fault(trade, snap)
+def update_brain_on_loss(trade: Dict, snap: Optional[MarketSnapshot], mem: Dict, fomc_phase: str) -> str:
+    fault = classify_fault(trade, snap, fomc_phase)
     asset = trade.get("asset", "")
-
-    # Record fault
-    mem.setdefault("fault_history", []).append({
-        "ts": _now_utc_str(), "asset": asset, "fault": fault,
-    })
-    # Keep only last 50 faults
+    mem.setdefault("fault_history", []).append({"ts": _now_utc_str(), "asset": asset, "fault": fault})
     mem["fault_history"] = mem["fault_history"][-50:]
-
-    # Raise threshold for this asset (max cap at 90)
-    current_thresh = get_adaptive_threshold(asset, mem)
+    current_thresh = mem.get("asset_thresholds", {}).get(asset, BASE_MIN_SIGNAL_SCORE)
     recent_faults = sum(1 for f in mem["fault_history"][-10:] if f["asset"] == asset)
     new_thresh = min(90, current_thresh + (recent_faults * 2))
     mem.setdefault("asset_thresholds", {})[asset] = new_thresh
-
-    # Update session stats
-    session = _get_current_session()
+    session = _get_current_session(fomc_phase)
     mem.setdefault("session_stats", {}).setdefault(asset, {}).setdefault(session, {"wins": 0, "losses": 0})
     mem["session_stats"][asset][session]["losses"] += 1
-
     save_adaptive_memory(mem)
-
     fault_labels = {
+        "FOMC_VOLATILITY": "FOMC-phase volatility caused stop-out (review phase timing)",
         "NEWS_SPIKE": "High-impact news spike caused excessive volatility",
         "CHOPPY_MARKET": "Low-trend environment (ADX < 18) produced false breakout",
         "BAD_SESSION": f"Historically weak session ({session}) for {asset}",
@@ -208,25 +305,21 @@ def update_brain_on_loss(trade: Dict, snap: Optional[MarketSnapshot], mem: Dict)
     return fault_labels.get(fault, fault)
 
 
-def update_brain_on_win(trade: Dict, mem: Dict) -> None:
-    """Updates adaptive memory after a TP hit. Gradually lowers threshold back toward base."""
+def update_brain_on_win(trade: Dict, mem: Dict, fomc_phase: str) -> None:
     asset = trade.get("asset", "")
-    session = _get_current_session()
-
-    # Lower threshold slightly on wins (never below base)
-    current_thresh = get_adaptive_threshold(asset, mem)
+    session = _get_current_session(fomc_phase)
+    current_thresh = mem.get("asset_thresholds", {}).get(asset, BASE_MIN_SIGNAL_SCORE)
     new_thresh = max(BASE_MIN_SIGNAL_SCORE, current_thresh - 1)
     mem.setdefault("asset_thresholds", {})[asset] = new_thresh
-
-    # Update session stats
     mem.setdefault("session_stats", {}).setdefault(asset, {}).setdefault(session, {"wins": 0, "losses": 0})
     mem["session_stats"][asset][session]["wins"] += 1
-
     save_adaptive_memory(mem)
 
 
-def check_news_blackout(api_key: str) -> Tuple[bool, str]:
-    """Checks Twelve Data Economic Calendar for upcoming high-impact events."""
+def check_news_blackout(api_key: str, fomc_phase: str) -> Tuple[bool, str]:
+    """Generic news blackout — SKIPPED during FOMC phases (FOMC has its own handler)."""
+    if fomc_phase != FOMCPhase.NORMAL:
+        return False, "FOMC engine active — generic news blackout deferred"
     if not api_key:
         return False, "No API key — news check disabled"
     try:
@@ -242,9 +335,11 @@ def check_news_blackout(api_key: str) -> Tuple[bool, str]:
             return False, "News feed empty"
         now = datetime.now(timezone.utc)
         for event in data["events"]:
-            try:
-                evt_time = datetime.strptime(event["date"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-            except (ValueError, KeyError):
+            title = event.get("title", "").upper()
+            if "FOMC" in title or "FEDERAL FUNDS RATE" in title:
+                continue  # Handled by FOMC engine
+            evt_time = _parse_fomc_datetime(event.get("date", ""))
+            if evt_time is None:
                 continue
             delta = (evt_time - now).total_seconds()
             if -NEWS_BLACKOUT_MINUTES * 60 < delta < NEWS_BLACKOUT_MINUTES * 60:
@@ -256,9 +351,8 @@ def check_news_blackout(api_key: str) -> Tuple[bool, str]:
         return False, f"News check failed ({exc})"
 
 
-def get_session_bias(asset: str, mem: Dict) -> Tuple[int, str]:
-    """Returns score adjustment based on historical session performance for this asset."""
-    session = _get_current_session()
+def get_session_bias(asset: str, mem: Dict, fomc_phase: str) -> Tuple[int, str]:
+    session = _get_current_session(fomc_phase)
     stats = mem.get("session_stats", {}).get(asset, {}).get(session, {})
     wins = stats.get("wins", 0)
     losses = stats.get("losses", 0)
@@ -276,7 +370,7 @@ def get_session_bias(asset: str, mem: Dict) -> Tuple[int, str]:
 
 
 # -----------------------------------------------------------------------------
-# 3. DATA MODELS: 3-TF SCORING, LIMIT TRADES & PERSISTENT TRADE TRACKER
+# 4. DATA MODELS
 # -----------------------------------------------------------------------------
 @dataclass
 class TimeframeBreakdown:
@@ -393,7 +487,6 @@ def calculate_position_size(
     denom = float(sl_distance_points) * float(asset_point_value)
     rr1 = (tp1_distance_price / sl_distance_points) if (tp1_distance_price and sl_distance_points > 0) else 0.0
     rr2 = (tp2_distance_price / sl_distance_points) if (tp2_distance_price and sl_distance_points > 0) else 0.0
-
     if safe_cap <= 0 or sl_distance_points <= 0 or asset_point_value <= 0:
         return RiskCalculation(
             safe_cap, capped_risk, max_risk_usd, max(0.0, sl_distance_points), max(0.0, asset_point_value),
@@ -401,7 +494,6 @@ def calculate_position_size(
             "Enter positive Capital, SL Distance, and Point Value.", False,
             "All inputs must be greater than zero.",
         )
-
     exact = (safe_cap * capped_risk) / denom
     safe_size = math.floor(exact * 100.0) / 100.0
     actual_usd = safe_size * denom
@@ -412,7 +504,7 @@ def calculate_position_size(
         f"= ${max_risk_usd:,.2f} / ${denom:,.2f} = {exact:.4f} → {safe_size:.2f} lots (floored for ≤ 2% cap)"
     )
     warn = (
-        "Exact lot size below 0.01 at this contract point value. Do not round up — adjust capital, tighten SL, or match broker micro-contract."
+        "Exact lot size below 0.01. Do not round up — adjust capital, tighten SL, or match broker micro-contract."
         if (safe_size == 0.0 and exact > 0.0) else ""
     )
     return RiskCalculation(
@@ -425,7 +517,7 @@ def calculate_position_size(
 
 
 # -----------------------------------------------------------------------------
-# 4. PERSISTENT PER-PAIR TRADE TRACKER & ANTI-SPAM ENGINE
+# 5. TRADE TRACKER & ANTI-SPAM ENGINE
 # -----------------------------------------------------------------------------
 @dataclass
 class TradeRecord:
@@ -443,6 +535,24 @@ class TradeRecord:
     @property
     def is_open(self) -> bool:
         return self.status in ("PENDING LIMIT", "ACTIVE")
+
+    def age_seconds(self) -> float:
+        return time.time() - self.created_ts
+
+    def is_stale(self) -> bool:
+        if self.status == "PENDING_LIMIT":
+            return self.age_seconds() > STALE_PENDING_SEC
+        if self.status == "ACTIVE":
+            return self.age_seconds() > STALE_ACTIVE_SEC
+        return False
+
+    def staleness_label(self) -> str:
+        if not self.is_stale():
+            return ""
+        age_min = int(self.age_seconds() / 60)
+        if self.status == "PENDING LIMIT":
+            return f"⚠ STALE PENDING ({age_min}m unfilled — momentum may have shifted)"
+        return f"⚠ STALE ACTIVE ({age_min}m without TP2 — re-evaluate structure)"
 
 
 def _now_utc_str() -> str:
@@ -478,14 +588,11 @@ def create_trade_from_snapshot(snap: MarketSnapshot, capital: float, risk_dec: f
         capital, snap.sl_distance_points, snap.spec.default_point_value,
         risk_dec, snap.tp1_distance_price, snap.tp2_distance_price,
     )
-    # RECOVERABILITY GATE
     if r.safe_position_size <= 0.0:
         return None
-
     now_ts = time.time()
     now_str = _now_utc_str()
     at_zone = snap.distance_to_limit_pts() <= snap.spec.sniper_buffer_pts * 1.25
-
     return TradeRecord(
         trade_id=f"{snap.asset.replace('/', '')}-{int(now_ts)}",
         asset=snap.asset, bias=snap.bias, order_type=snap.order_type,
@@ -548,7 +655,7 @@ def evaluate_trade_against_market(trade: TradeRecord, snap: MarketSnapshot) -> b
     return changed
 
 
-def sync_journal_with_markets(journal: Dict[str, object], snaps_map: Dict[str, MarketSnapshot], mem: Dict) -> int:
+def sync_journal_with_markets(journal: Dict[str, object], snaps_map: Dict[str, MarketSnapshot], mem: Dict, fomc_phase: str) -> int:
     updates = 0
     for t_dict in journal.get("trades", []):
         asset = t_dict.get("asset", "")
@@ -559,12 +666,11 @@ def sync_journal_with_markets(journal: Dict[str, object], snaps_map: Dict[str, M
         if evaluate_trade_against_market(trade, snaps_map[asset]):
             t_dict.update(asdict(trade))
             updates += 1
-            # AUTO-LEARN: Update brain on resolution
             if prev_status != trade.status:
                 if trade.sl_hit:
-                    update_brain_on_loss(t_dict, snaps_map.get(asset), mem)
+                    update_brain_on_loss(t_dict, snaps_map.get(asset), mem, fomc_phase)
                 elif trade.tp1_hit or trade.tp2_hit:
-                    update_brain_on_win(t_dict, mem)
+                    update_brain_on_win(t_dict, mem, fomc_phase)
     return updates
 
 
@@ -592,25 +698,26 @@ def check_pair_signal_eligibility(
 def auto_register_new_limit_trades(
     journal: Dict[str, object], active_dataset: List[MarketSnapshot],
     capital: float, risk_dec: float, cooldown_minutes: int,
-    mem: Dict, news_blackout: bool,
+    mem: Dict, news_blackout: bool, fomc_phase: str,
 ) -> List[TradeRecord]:
     snaps_map = {s.asset: s for s in active_dataset}
-    sync_journal_with_markets(journal, snaps_map, mem)
+    sync_journal_with_markets(journal, snaps_map, mem, fomc_phase)
     newly_created: List[TradeRecord] = []
     open_count = sum(1 for t in journal.get("trades", []) if t.get("status") in ("PENDING LIMIT", "ACTIVE"))
-    max_concurrent_pairs = 3
+    max_concurrent = get_fomc_max_concurrent(fomc_phase)
 
     candidates = sorted(
         [s for s in active_dataset if s.scoring.all_3_tfs_aligned],
         key=lambda x: x.scoring.total_score, reverse=True,
     )
     for snap in candidates:
-        if open_count >= max_concurrent_pairs:
+        if open_count >= max_concurrent:
             break
         if news_blackout:
             continue
-        # Apply adaptive threshold
-        adaptive_gate = get_adaptive_threshold(snap.asset, mem)
+        if fomc_phase == FOMCPhase.BLACKOUT:
+            continue
+        adaptive_gate = get_adaptive_threshold(snap.asset, mem, fomc_phase)
         if snap.scoring.total_score < adaptive_gate:
             continue
         eligible, _, _ = check_pair_signal_eligibility(snap.asset, journal, cooldown_minutes)
@@ -627,7 +734,7 @@ def auto_register_new_limit_trades(
 
 
 # -----------------------------------------------------------------------------
-# 5. LIVE MARKET ENGINES: TWELVE DATA (PRIMARY) + YAHOO FINANCE (FALLBACK)
+# 6. LIVE MARKET ENGINES
 # -----------------------------------------------------------------------------
 def _fmt(val: float, decimals: int) -> str:
     return f"{val:,.{decimals}f}"
@@ -732,7 +839,8 @@ def _calc_adx(df: pd.DataFrame, period: int = 14) -> float:
 
 
 def _compute_limit_trade_levels(
-    spec: AssetSpec, bias: str, price: float, df_3m: pd.DataFrame, atr_15m: float
+    spec: AssetSpec, bias: str, price: float, df_3m: pd.DataFrame, atr_15m: float,
+    fomc_phase: str = FOMCPhase.NORMAL,
 ) -> Tuple[float, float, float, float, str]:
     is_buy = bias == "BUY"
     ema20_3m = float(_calc_ema(df_3m["close"], 20).iloc[-1])
@@ -755,7 +863,10 @@ def _compute_limit_trade_levels(
             zone_desc = "3M Bearish Fair Value Gap (FVG) Midpoint"
             break
 
-    pullback_offset = min(swing_range * 0.35, atr_15m * 0.60)
+    # FOMC Pre-Sniper: widen pullback buffer to catch deeper liquidity grabs
+    buffer_mult = 1.5 if fomc_phase == FOMCPhase.PRE_SNIPER else 1.0
+    pullback_offset = min(swing_range * 0.35 * buffer_mult, atr_15m * 0.60 * buffer_mult)
+
     if fvg_mid is not None:
         limit_entry = fvg_mid
     else:
@@ -773,9 +884,10 @@ def _compute_limit_trade_levels(
         limit_entry = max(limit_entry, price)
     limit_entry = round(limit_entry, spec.decimals)
 
-    # --- TIGHTENED SL WITH ATR CEILING ---
+    # FOMC-aware ATR SL multiplier
+    atr_sl_mult = get_fomc_sl_multiplier(fomc_phase)
     struct_sl_dist = (limit_entry - swing_low) if is_buy else (swing_high - limit_entry)
-    atr_sl_cap = atr_15m * 1.5
+    atr_sl_cap = atr_15m * atr_sl_mult
     min_sl = spec.min_sl_pts * spec.point_size
     max_sl = (spec.max_sl_pts * 0.85) * spec.point_size
     sl_dist = max(min_sl, min(max_sl, min(struct_sl_dist, atr_sl_cap) + spec.spread_pts * spec.point_size))
@@ -789,17 +901,21 @@ def _compute_limit_trade_levels(
         tp1 = round(limit_entry - sl_dist * 2.0, spec.decimals)
         tp2 = round(limit_entry - sl_dist * 3.5, spec.decimals)
 
+    if fomc_phase == FOMCPhase.PRE_SNIPER:
+        zone_desc += " [FOMC PRE-SNIPER]"
+    elif fomc_phase == FOMCPhase.POST_MOMENTUM:
+        zone_desc += " [FOMC MOMENTUM]"
+
     return limit_entry, sl, tp1, tp2, zone_desc
 
 
 def _score_live_asset(
     asset: str, df_1h: pd.DataFrame, df_15m: pd.DataFrame, df_3m: pd.DataFrame,
-    meta: dict, feed_source: str, mem: Dict,
+    meta: dict, feed_source: str, mem: Dict, fomc_phase: str,
 ) -> MarketSnapshot:
     spec = ASSET_SPECS[asset]
     price = float(meta.get("regularMarketPrice") or df_3m["close"].iloc[-1])
 
-    # --- 1H MACRO TREND (MAX 50 PTS) ---
     ema20_s = _calc_ema(df_1h["close"], 20)
     ema20 = float(ema20_s.iloc[-1])
     ema50 = float(_calc_ema(df_1h["close"], 50).iloc[-1])
@@ -832,7 +948,6 @@ def _score_live_asset(
     trend_word = "bullish uptrend" if is_buy else "bearish downtrend"
     detail_1h = f"a {trend_word} with price at {_fmt(price, spec.decimals)} relative to the 1H 50 EMA ({_fmt(ema50, spec.decimals)}) and ADX at {adx_1h}"
 
-    # --- 15M MOMENTUM & SETUP ZONE (MAX 30 PTS) ---
     rsi_15m = round(float(_calc_rsi(df_15m["close"], 14).iloc[-1]), 1)
     ema20_15m = float(_calc_ema(df_15m["close"], 20).iloc[-1])
     atr_15m = float(_calc_atr(df_15m, 14).iloc[-1])
@@ -854,7 +969,6 @@ def _score_live_asset(
     score_15m = zone_pts + rsi_pts
     detail_15m = f"price testing the {zone_label.lower()} zone (range width {zone_width / spec.point_size:.1f} {spec.point_label}) with 15-minute RSI at {rsi_15m}"
 
-    # --- 3M PRECISE ENTRY TRIGGER (MAX 20 PTS) ---
     c1, c2, c3 = df_3m.iloc[-1], df_3m.iloc[-2], df_3m.iloc[-3]
     b1 = abs(float(c1["close"] - c1["open"]))
     r1 = max(float(c1["high"] - c1["low"]), 1e-9)
@@ -887,11 +1001,10 @@ def _score_live_asset(
     score_3m = trig_pts + liq_pts
     detail_3m = f"{trig_lbl.lower()} ({session_lbl.lower()})"
 
-    # --- SESSION BIAS ADJUSTMENT FROM BRAIN ---
-    session_adj, session_note = get_session_bias(asset, mem)
+    session_adj, session_note = get_session_bias(asset, mem, fomc_phase)
     score_3m = max(0, min(WEIGHT_3M_MAX, score_3m + session_adj))
 
-    limit_entry, sl, tp1, tp2, zone_desc = _compute_limit_trade_levels(spec, bias, price, df_3m, atr_15m)
+    limit_entry, sl, tp1, tp2, zone_desc = _compute_limit_trade_levels(spec, bias, price, df_3m, atr_15m, fomc_phase)
 
     breakdown = TimeframeBreakdown(
         score_1h=score_1h, score_15m=score_15m, score_3m=score_3m,
@@ -926,7 +1039,7 @@ def _score_live_asset(
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def fetch_all_regulated_markets(api_key: str, mem: Dict) -> Tuple[List[MarketSnapshot], List[str], str]:
+def fetch_all_regulated_markets(api_key: str, mem: Dict, fomc_phase: str) -> Tuple[List[MarketSnapshot], List[str], str]:
     snapshots: List[MarketSnapshot] = []
     notes: List[str] = []
     td_count = 0
@@ -939,7 +1052,7 @@ def fetch_all_regulated_markets(api_key: str, mem: Dict) -> Tuple[List[MarketSna
                 df_1m = _fetch_twelvedata_ohlcv(spec.twelve_symbol, "1min", 180, api_key)
                 df_3m = df_1m.resample("3min").agg({"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
                 if len(df_1h) >= 25 and len(df_15m) >= 20 and len(df_3m) >= 5:
-                    snapshots.append(_score_live_asset(asset, df_1h, df_15m, df_3m, {}, "TWELVE DATA LIVE", mem))
+                    snapshots.append(_score_live_asset(asset, df_1h, df_15m, df_3m, {}, "TWELVE DATA LIVE", mem, fomc_phase))
                     td_count += 1; loaded = True
                 else:
                     raise ValueError("Insufficient Twelve Data candle history.")
@@ -953,7 +1066,7 @@ def fetch_all_regulated_markets(api_key: str, mem: Dict) -> Tuple[List[MarketSna
                 df_3m = df_5m.resample("3min").agg({"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
                 if len(df_1h) < 25 or len(df_15m) < 20 or len(df_3m) < 5:
                     raise ValueError("Insufficient Yahoo candle history.")
-                snapshots.append(_score_live_asset(asset, df_1h, df_15m, df_3m, meta, "YAHOO LIVE", mem))
+                snapshots.append(_score_live_asset(asset, df_1h, df_15m, df_3m, meta, "YAHOO LIVE", mem, fomc_phase))
             except Exception as exc:
                 notes.append(f"{asset} unavailable ({exc})")
     if td_count >= 3:
@@ -968,13 +1081,13 @@ def fetch_all_regulated_markets(api_key: str, mem: Dict) -> Tuple[List[MarketSna
 
 
 # -----------------------------------------------------------------------------
-# 6. DEMO MOCK DATA ENGINE
+# 7. DEMO MOCK DATA ENGINE
 # -----------------------------------------------------------------------------
 def _jitter(base: float, step: float, tick: int, phase: int) -> float:
     return base if tick == 0 else base + math.sin((tick + phase) * 1.15) * step
 
 
-def get_mock_market_data(scan_tick: int = 0, mem: Optional[Dict] = None) -> List[MarketSnapshot]:
+def get_mock_market_data(scan_tick: int = 0, mem: Optional[Dict] = None, fomc_phase: str = FOMCPhase.NORMAL) -> List[MarketSnapshot]:
     now = _now_utc_str()
     step = scan_tick % 4
     if mem is None:
@@ -989,7 +1102,7 @@ def get_mock_market_data(scan_tick: int = 0, mem: Optional[Dict] = None) -> List
     gbp_live = round(1.27720 + _jitter(0.0, 0.0004, scan_tick, 5), 5)
 
     def _mock_snap(asset, bias, live, limit, sl, tp1, tp2, adx, rsi, desc_1h, desc_15m, desc_3m, zone, hi, lo, s1h, s15m, s3m):
-        adj, snote = get_session_bias(asset, mem)
+        adj, snote = get_session_bias(asset, mem, fomc_phase)
         s3m_adj = max(0, min(WEIGHT_3M_MAX, s3m + adj))
         return MarketSnapshot(
             asset, bias, live, limit, sl, tp1, tp2, adx, rsi,
@@ -1018,12 +1131,18 @@ def get_mock_market_data(scan_tick: int = 0, mem: Optional[Dict] = None) -> List
 
 
 # -----------------------------------------------------------------------------
-# 7. AUDIO-STYLE RATIONALE GENERATOR
+# 8. AUDIO-STYLE RATIONALE GENERATOR
 # -----------------------------------------------------------------------------
-def build_audio_rationale(snapshot: MarketSnapshot, risk: RiskCalculation, mem: Dict) -> str:
+def build_audio_rationale(snapshot: MarketSnapshot, risk: RiskCalculation, mem: Dict, fomc_phase: str) -> str:
     sc = snapshot.scoring
-    adaptive_gate = get_adaptive_threshold(snapshot.asset, mem)
-    session_adj, session_note = get_session_bias(snapshot.asset, mem)
+    adaptive_gate = get_adaptive_threshold(snapshot.asset, mem, fomc_phase)
+    session_adj, session_note = get_session_bias(snapshot.asset, mem, fomc_phase)
+
+    fomc_note = ""
+    if fomc_phase == FOMCPhase.PRE_SNIPER:
+        fomc_note = "⚠️ FOMC PRE-SNIPER MODE: Widened entry buffer, tighter SL, max 1 concurrent pair. "
+    elif fomc_phase == FOMCPhase.POST_MOMENTUM:
+        fomc_note = "📈 FOMC POST-MOMENTUM MODE: Lowered gate, 2× ATR stop loss with reduced size to maintain 2% risk. "
 
     if sc.all_3_tfs_aligned and sc.total_score >= adaptive_gate:
         sl_line = (
@@ -1035,7 +1154,7 @@ def build_audio_rationale(snapshot: MarketSnapshot, risk: RiskCalculation, mem: 
         session_audio = f"Session analysis shows {session_note}. " if session_adj != 0 else ""
         return (
             f"Here is your 3-timeframe Limit Trade briefing for {snapshot.asset} ({snapshot.order_type}). "
-            f"{brain_note}{session_audio}"
+            f"{fomc_note}{brain_note}{session_audio}"
             f"After analyzing all 3 timeframes: the 1-hour chart shows {sc.detail_1h} ({sc.score_1h} points); "
             f"the 15-minute chart shows {sc.detail_15m} ({sc.score_15m} points); "
             f"and the 3-minute chart printed {sc.detail_3m} ({sc.score_3m} points). "
@@ -1048,6 +1167,7 @@ def build_audio_rationale(snapshot: MarketSnapshot, risk: RiskCalculation, mem: 
     reason = f"Score {sc.total_score} below adaptive gate of {adaptive_gate}" if sc.all_3_tfs_aligned else sc.alignment_summary
     return (
         f"Here is why we are standing aside on {snapshot.asset} right now. "
+        f"{fomc_note}"
         f"1-hour chart: {sc.detail_1h} ({sc.score_1h} points). "
         f"15-minute chart: {sc.detail_15m} ({sc.score_15m} points). "
         f"3-minute chart: {sc.detail_3m} ({sc.score_3m} points). "
@@ -1057,7 +1177,7 @@ def build_audio_rationale(snapshot: MarketSnapshot, risk: RiskCalculation, mem: 
 
 
 # -----------------------------------------------------------------------------
-# 8. MOBILE-FIRST RED TERMINAL STYLING (STRICTLY ZERO GREEN ANYWHERE)
+# 9. MOBILE-FIRST RED TERMINAL STYLING
 # -----------------------------------------------------------------------------
 def _stretch_kwargs(func) -> dict:
     return {"width": "stretch"} if "width" in inspect.signature(func).parameters else {"use_container_width": True}
@@ -1083,6 +1203,7 @@ button[kind="secondary"]:hover{border-color:#EF4444!important;background:rgba(22
 .hero-sub{color:#94A3B8;font-size:.84rem;margin-top:.3rem;}
 .sniper-banner{background:linear-gradient(90deg,rgba(220,38,38,.20),rgba(17,20,27,.96));border:1px solid #EF4444;border-left:5px solid #EF4444;border-radius:11px;padding:.68rem .9rem;margin:.5rem 0 .85rem;font-size:.82rem;color:#FEE2E2;}
 .news-blackout{background:#7F1D1D;border:1px solid #EF4444;color:#FFF;padding:10px;border-radius:8px;text-align:center;font-weight:bold;margin-bottom:15px;}
+.fomc-banner{background:linear-gradient(90deg,#450a0a,#7f1d1d);border:2px solid #EF4444;color:#FFF;padding:12px;border-radius:10px;text-align:center;font-weight:bold;margin-bottom:15px;font-size:0.9rem;}
 .kpi-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:.58rem;margin-bottom:.95rem;}
 @media(min-width:640px){.kpi-grid{grid-template-columns:repeat(4,1fr);}}
 .kpi-tile{background:#13161C;border:1px solid #262C37;border-left:3px solid #DC2626;border-radius:11px;padding:.7rem .8rem;}
@@ -1091,6 +1212,8 @@ button[kind="secondary"]:hover{border-color:#EF4444!important;background:rgba(22
 .kpi-sub{color:#FCA5A5;font-size:.72rem;margin-top:.1rem;}
 .signal-card{background:linear-gradient(165deg,#161A23,#11141B);border:1px solid rgba(220,38,38,.55);border-left:5px solid #DC2626;border-radius:14px;padding:.96rem 1rem;margin-bottom:.6rem;box-shadow:0 8px 24px rgba(0,0,0,.36);}
 .signal-card-selected{border:1.5px solid #EF4444;border-left:6px solid #EF4444;box-shadow:0 0 0 1px rgba(239,68,68,.25),0 10px 26px rgba(220,38,38,.18);}
+.signal-card-stale{opacity:0.55;border-left-color:#6B7280;border-color:#3B4252;}
+.stale-banner{background:#2D1215;border:1px solid #EF4444;border-radius:8px;padding:.45rem .7rem;margin-bottom:.5rem;font-size:.76rem;color:#FCA5A5;font-weight:700;}
 .card-top{display:flex;justify-content:space-between;align-items:flex-start;gap:.5rem;flex-wrap:wrap;margin-bottom:.7rem;}
 .asset-title{color:#FFF;font-size:1.24rem;font-weight:800;}
 .asset-meta{color:#94A3B8;font-size:.73rem;margin-top:.12rem;}
@@ -1141,27 +1264,34 @@ button[kind="secondary"]:hover{border-color:#EF4444!important;background:rgba(22
 
 
 # -----------------------------------------------------------------------------
-# 9. UI RENDERING HELPERS
+# 10. UI RENDERING HELPERS
 # -----------------------------------------------------------------------------
 def render_signal_card(snap, risk, is_selected, tracked_trade, lock_reason, adaptive_gate):
     spec, sc = snap.spec, snap.scoring
+    is_stale = tracked_trade.get("_stale", False) if tracked_trade else False
+    stale_msg = tracked_trade.get("_stale_msg", "") if tracked_trade else ""
     sel_cls = " signal-card-selected" if is_selected else ""
+    stale_cls = " signal-card-stale" if is_stale else ""
     badge_cls = "badge-buy" if snap.bias == "BUY" else "badge-sell"
     arrow = "▲ BUY LIMIT" if snap.bias == "BUY" else "▼ SELL LIMIT"
     grade = "A+ SNIPER" if sc.total_score >= 80 else "SNIPER LIMIT"
     mode_badge = f'<span class="badge-sniper">🎯 {grade}</span>'
     sl_note = f"≤ 2% Risk (${risk.actual_dollar_risk:,.2f} · {risk.actual_risk_pct * 100:.2f}%)"
     gate_note = f"Gate: {adaptive_gate}" if adaptive_gate != BASE_MIN_SIGNAL_SCORE else "Gate: 70"
+    stale_banner = f'<div class="stale-banner">{html.escape(stale_msg)}</div>' if is_stale else ""
 
-    if tracked_trade:
+    if tracked_trade and not is_stale:
         tp1_tick = "✓ TP1 HIT" if tracked_trade.get("tp1_hit") else "⏳ TP1"
         tp2_tick = "✓ TP2 HIT" if tracked_trade.get("tp2_hit") else "⏳ TP2"
         status_banner = f'<div class="sniper-status-bar"><span>🔒 <strong>{html.escape(lock_reason)}</strong></span><span>{tp1_tick} · {tp2_tick}</span></div>'
+    elif is_stale:
+        status_banner = f'<div class="sniper-status-bar"><span>⚠ <strong>STALE SIGNAL</strong></span><span>{gate_note}</span></div>'
     else:
         status_banner = f'<div class="sniper-status-bar"><span><strong>🎯 3-TF Limit:</strong> {html.escape(snap.limit_proximity_label())}</span><span>R:R <strong>1:{snap.rr_tp1:.1f} / 1:{snap.rr_tp2:.1f}</strong> · {gate_note}</span></div>'
 
     st.markdown(
-        f'<div class="signal-card{sel_cls}">'
+        f'<div class="signal-card{sel_cls}{stale_cls}">'
+        f'{stale_banner}'
         f'<div class="card-top"><div><div class="asset-title">{html.escape(snap.asset)}</div>'
         f'<div class="asset-meta">{html.escape(spec.category)} · {html.escape(snap.feed_source)}</div></div>'
         f'<div class="badges">{mode_badge}<span class="{badge_cls}">{arrow}</span>'
@@ -1247,12 +1377,12 @@ def render_audio_player(script_text):
         components.html(player_html, height=50)
 
 
-def build_scanner_dataframe(snapshots, capital, risk_pct, journal, cooldown_min, mem):
+def build_scanner_dataframe(snapshots, capital, risk_pct, journal, cooldown_min, mem, fomc_phase):
     rows = []
     for s in snapshots:
         r = calculate_position_size(capital, s.sl_distance_points, s.spec.default_point_value, risk_pct, s.tp1_distance_price, s.tp2_distance_price)
         eligible, lock_msg, _ = check_pair_signal_eligibility(s.asset, journal, cooldown_min)
-        agate = get_adaptive_threshold(s.asset, mem)
+        agate = get_adaptive_threshold(s.asset, mem, fomc_phase)
         if not s.scoring.all_3_tfs_aligned:
             gate = "WAIT (3-TF)"
         elif s.scoring.total_score < agate:
@@ -1294,7 +1424,7 @@ def render_market_table_html(df):
 
 
 # -----------------------------------------------------------------------------
-# 10. SESSION STATE & MAIN STREAMLIT APP
+# 11. MAIN STREAMLIT APP
 # -----------------------------------------------------------------------------
 def init_session_state(initial_snap):
     defaults = {
@@ -1336,7 +1466,7 @@ def apply_pending_calculator_sync(snaps_map):
 
 
 def main():
-    st.set_page_config(page_title="Adaptive Signal Desk", page_icon="🔴", layout="centered", initial_sidebar_state="collapsed")
+    st.set_page_config(page_title="Adaptive Signal Desk + FOMC", page_icon="🔴", layout="centered", initial_sidebar_state="collapsed")
     inject_red_terminal_css()
 
     journal = load_trade_journal()
@@ -1345,10 +1475,13 @@ def main():
     session_key = str(st.session_state.get("td_api_key_input", "")).strip()
     active_api_key = secret_key or session_key
 
-    # News blackout check
-    news_blackout, news_msg = check_news_blackout(active_api_key)
+    # FOMC Phase Detection
+    fomc_phase, fomc_msg, fomc_event_time = get_fomc_phase(active_api_key)
 
-    live_snaps, live_notes, feed_banner = fetch_all_regulated_markets(active_api_key, mem)
+    # Generic News Blackout (deferred during FOMC phases)
+    news_blackout, news_msg = check_news_blackout(active_api_key, fomc_phase)
+
+    live_snaps, live_notes, feed_banner = fetch_all_regulated_markets(active_api_key, mem, fomc_phase)
     using_live = len(live_snaps) > 0
 
     if "data_mode" not in st.session_state:
@@ -1357,7 +1490,7 @@ def main():
     if st.session_state["data_mode"] == "Live Regulated Feed" and using_live:
         active_dataset = live_snaps
     else:
-        active_dataset = get_mock_market_data(st.session_state.get("scan_tick", 0), mem)
+        active_dataset = get_mock_market_data(st.session_state.get("scan_tick", 0), mem, fomc_phase)
 
     snaps_map = {s.asset: s for s in active_dataset}
     init_session_state(active_dataset[0])
@@ -1366,28 +1499,31 @@ def main():
     cooldown_min = int(st.session_state["cooldown_minutes"])
     capital = float(st.session_state["account_capital"])
     risk_dec = min(float(st.session_state["risk_pct"]) / 100.0, MAX_RISK_PCT)
-    newly_logged = auto_register_new_limit_trades(journal, active_dataset, capital, risk_dec, cooldown_min, mem, news_blackout)
+    newly_logged = auto_register_new_limit_trades(journal, active_dataset, capital, risk_dec, cooldown_min, mem, news_blackout, fomc_phase)
 
     # DISCLAIMER
     st.markdown(f'<div class="disclaimer-banner"><span class="disclaimer-icon">NOTICE</span><span class="disclaimer-text">{html.escape(DISCLAIMER_TEXT)}</span></div>', unsafe_allow_html=True)
 
-    # NEWS BLACKOUT BANNER
-    if news_blackout:
+    # FOMC BANNER (takes priority over generic news)
+    if fomc_phase != FOMCPhase.NORMAL:
+        st.markdown(f'<div class="fomc-banner">{html.escape(fomc_msg)}</div>', unsafe_allow_html=True)
+    elif news_blackout:
         st.markdown(f'<div class="news-blackout">{html.escape(news_msg)} — NEW LIMIT ORDERS PAUSED</div>', unsafe_allow_html=True)
 
     # HERO
-    mode_eyebrow = feed_banner if st.session_state["data_mode"] == "Live Regulated Feed" else "DEMO MOCK MODE (OFFLINE SIMULATION)"
+    mode_eyebrow = feed_banner if st.session_state["data_mode"] == "Live Regulated Feed" else "DEMO MOCK MODE"
+    fomc_tag = f" · FOMC: {fomc_phase}" if fomc_phase != FOMCPhase.NORMAL else ""
     st.markdown(
-        f'<div class="hero-header"><div class="hero-eyebrow">● {html.escape(mode_eyebrow)}</div>'
+        f'<div class="hero-header"><div class="hero-eyebrow">● {html.escape(mode_eyebrow)}{html.escape(fomc_tag)}</div>'
         f'<h1 class="hero-title">Adaptive Trading Signal Desk</h1>'
-        f'<div class="hero-sub">3-TF Limit Engine + News Blackout + Adaptive Brain + Session Memory · ≤ 2% Risk · ATR-Capped SL</div></div>',
+        f'<div class="hero-sub">3-TF Limit Engine + FOMC Advantage + News Blackout + Adaptive Brain + Session Memory + Stale Detection · ≤ 2% Risk</div></div>',
         unsafe_allow_html=True,
     )
 
     # ACTION BAR
     c_step, c_scan = st.columns([1, 1])
     with c_step:
-        btn_txt = "⚡ Step Mock Price (Test TP/SL)" if st.session_state["data_mode"] == "Demo Mock Mode" else "↻ Monitor & Scan Limits"
+        btn_txt = "⚡ Step Mock Price" if st.session_state["data_mode"] == "Demo Mock Mode" else "↻ Monitor & Scan Limits"
         if st.button(btn_txt, type="primary", key="btn_scan", **_stretch_kwargs(st.button)):
             if st.session_state["data_mode"] == "Live Regulated Feed":
                 fetch_all_regulated_markets.clear()
@@ -1396,18 +1532,25 @@ def main():
             st.rerun()
     with c_scan:
         cats = ["All Regulated", "Major Forex", "Commodities", "Indices"]
-        st.session_state["category_filter"] = st.selectbox("Market Category Filter", cats, index=cats.index(st.session_state["category_filter"]), label_visibility="collapsed", key="sel_cat")
+        st.session_state["category_filter"] = st.selectbox("Filter", cats, index=cats.index(st.session_state["category_filter"]), label_visibility="collapsed", key="sel_cat")
 
-    st.markdown('<div class="sniper-banner"><strong>🎯 LIMIT-ONLY SNIPER ENGINE ACTIVE:</strong> Generates <strong>BUY LIMIT / SELL LIMIT</strong> orders ONLY when all 3 timeframes align ≥ adaptive gate. News blackout pauses signals during high-impact events. Brain auto-adapts thresholds from trade outcomes.</div>', unsafe_allow_html=True)
+    sniper_desc = '<strong>🎯 LIMIT-ONLY SNIPER ENGINE ACTIVE:</strong> TP2 wins auto-archive. Stale signals flagged ⚠.'
+    if fomc_phase == FOMCPhase.PRE_SNIPER:
+        sniper_desc = '<strong>🎯 FOMC PRE-SNIPER MODE:</strong> Widened entry buffers · Tighter SL · Max 1 concurrent pair · Blackout in 15m.'
+    elif fomc_phase == FOMCPhase.BLACKOUT:
+        sniper_desc = '<strong>🔴 FOMC BLACKOUT ACTIVE:</strong> All new signals paused until post-release momentum window opens.'
+    elif fomc_phase == FOMCPhase.POST_MOMENTUM:
+        sniper_desc = '<strong>📈 FOMC POST-MOMENTUM MODE:</strong> Lowered gate · 2× ATR SL · Reduced size for exact 2% risk · Capturing trend.'
+    st.markdown(f'<div class="sniper-banner">{sniper_desc}</div>', unsafe_allow_html=True)
 
-    # SETTINGS EXPANDER
+    # SETTINGS
     api_badge = "TWELVE DATA CONNECTED" if active_api_key else "ADD FREE TWELVE DATA API KEY"
-    with st.expander(f"⚙️ Capital, Risk, Cooldown & API ({api_badge})", expanded=False):
+    with st.expander(f"⚙️ Settings ({api_badge})", expanded=False):
         k1, k2 = st.columns(2)
         with k1:
-            st.session_state["account_capital"] = st.number_input("Account Capital ($)", min_value=100.0, max_value=10_000_000.0, value=float(st.session_state["account_capital"]), step=500.0, format="%.2f", key="in_cap")
+            st.session_state["account_capital"] = st.number_input("Capital ($)", min_value=100.0, max_value=10_000_000.0, value=float(st.session_state["account_capital"]), step=500.0, format="%.2f", key="in_cap")
         with k2:
-            st.session_state["risk_pct"] = st.slider("Risk % (Cap ≤ 2.00%)", min_value=0.25, max_value=2.00, value=float(st.session_state["risk_pct"]), step=0.25, format="%.2f%%", key="sl_risk")
+            st.session_state["risk_pct"] = st.slider("Risk % (≤ 2%)", min_value=0.25, max_value=2.00, value=float(st.session_state["risk_pct"]), step=0.25, format="%.2f%%", key="sl_risk")
         m1, m2 = st.columns(2)
         with m1:
             modes = ["Live Regulated Feed", "Demo Mock Mode"]
@@ -1419,11 +1562,9 @@ def main():
         with m2:
             cd_opts = [5, 15, 30, 60]
             cur_cd = int(st.session_state["cooldown_minutes"])
-            st.session_state["cooldown_minutes"] = st.selectbox("Anti-Spam Cooldown", cd_opts, index=cd_opts.index(cur_cd) if cur_cd in cd_opts else 1, format_func=lambda x: f"{x} min", key="sel_cd")
-        st.markdown("---")
+            st.session_state["cooldown_minutes"] = st.selectbox("Cooldown", cd_opts, index=cd_opts.index(cur_cd) if cur_cd in cd_opts else 1, format_func=lambda x: f"{x} min", key="sel_cd")
         if not secret_key:
-            st.text_input("Free Twelve Data API Key (news + spot data)", type="password", key="td_api_key_input", placeholder="Paste free key from twelvedata.com...")
-            st.caption("Unlocks real-time Spot XAU/USD, WTI/USD, FX + Economic Calendar news blackout.")
+            st.text_input("Twelve Data API Key", type="password", key="td_api_key_input", placeholder="Paste free key from twelvedata.com...")
 
     if live_notes and st.session_state["data_mode"] == "Live Regulated Feed":
         with st.expander(f"Feed Notes ({len(live_notes)})", expanded=False):
@@ -1432,25 +1573,39 @@ def main():
     # COMPUTE SETS
     cat = st.session_state["category_filter"]
     filtered = [s for s in active_dataset if cat == "All Regulated" or s.spec.category == cat]
-    qualified_snaps = sorted([s for s in filtered if s.scoring.all_3_tfs_aligned and s.scoring.total_score >= get_adaptive_threshold(s.asset, mem)], key=lambda x: x.scoring.total_score, reverse=True)
-    blocked_snaps = [s for s in filtered if not s.scoring.all_3_tfs_aligned or s.scoring.total_score < get_adaptive_threshold(s.asset, mem)]
     trades_list = journal.get("trades", [])
+    stale_map: Dict[str, Tuple[bool, str]] = {}
+    for t in trades_list:
+        if t.get("status") in ("PENDING LIMIT", "ACTIVE"):
+            tr = TradeRecord(**t)
+            if tr.is_stale():
+                stale_map[tr.asset] = (True, tr.staleness_label())
+
+    all_qualified = sorted(
+        [s for s in filtered if s.scoring.all_3_tfs_aligned and s.scoring.total_score >= get_adaptive_threshold(s.asset, mem, fomc_phase)],
+        key=lambda x: x.scoring.total_score, reverse=True,
+    )
+    fresh_snaps = [s for s in all_qualified if s.asset not in stale_map]
+    stale_snaps = [s for s in all_qualified if s.asset in stale_map]
+    blocked_snaps = [s for s in filtered if not s.scoring.all_3_tfs_aligned or s.scoring.total_score < get_adaptive_threshold(s.asset, mem, fomc_phase)]
+
     open_trades = [t for t in trades_list if t.get("status") in ("PENDING LIMIT", "ACTIVE")]
-    closed_trades = [t for t in trades_list if t.get("status") not in ("PENDING LIMIT", "ACTIVE")]
     tp1_hits = sum(1 for t in trades_list if t.get("tp1_hit"))
     tp2_hits = sum(1 for t in trades_list if t.get("tp2_hit"))
     sl_hits = sum(1 for t in trades_list if t.get("sl_hit"))
 
-    if qualified_snaps and st.session_state["selected_asset"] not in {s.asset for s in qualified_snaps}:
-        st.session_state["selected_asset"] = qualified_snaps[0].asset
+    display_snaps = fresh_snaps + stale_snaps
+    if display_snaps and st.session_state["selected_asset"] not in {s.asset for s in display_snaps}:
+        st.session_state["selected_asset"] = display_snaps[0].asset
 
-    top_asset = qualified_snaps[0].asset if qualified_snaps else "None"
-    top_sub = f"{qualified_snaps[0].order_type} · {qualified_snaps[0].scoring.total_score}/100" if qualified_snaps else "Waiting for 3-TF alignment"
+    top_asset = fresh_snaps[0].asset if fresh_snaps else (stale_snaps[0].asset if stale_snaps else "None")
+    top_sub = f"{fresh_snaps[0].order_type} · {fresh_snaps[0].scoring.total_score}/100" if fresh_snaps else "Waiting for fresh alignment"
 
     # KPI TILES
+    max_conc = get_fomc_max_concurrent(fomc_phase)
     st.markdown(
         f'<div class="kpi-grid">'
-        f'<div class="kpi-tile"><div class="kpi-label">3-TF Setups</div><div class="kpi-value">{len(qualified_snaps)} / {len(filtered)}</div><div class="kpi-sub">Open: {len(open_trades)} / 3</div></div>'
+        f'<div class="kpi-tile"><div class="kpi-label">Fresh Setups</div><div class="kpi-value">{len(fresh_snaps)}</div><div class="kpi-sub">Stale: {len(stale_snaps)} · Max Pairs: {max_conc}</div></div>'
         f'<div class="kpi-tile"><div class="kpi-label">Top Setup</div><div class="kpi-value">{html.escape(top_asset)}</div><div class="kpi-sub">{html.escape(top_sub)}</div></div>'
         f'<div class="kpi-tile"><div class="kpi-label">Results</div><div class="kpi-value">TP1:{tp1_hits} TP2:{tp2_hits}</div><div class="kpi-sub">SL:{sl_hits} · Total:{len(trades_list)}</div></div>'
         f'<div class="kpi-tile"><div class="kpi-label">Risk Cap</div><div class="kpi-value">{risk_dec*100:.2f}%</div><div class="kpi-sub">Max ${capital*risk_dec:,.2f}/trade</div></div>'
@@ -1461,18 +1616,18 @@ def main():
 
     # TAB 1: SIGNALS
     with tab_sig:
-        st.caption(f"Last Scan: {active_dataset[0].timestamp_utc} · News: {'BLACKOUT' if news_blackout else 'Clear'} · Cooldown: {cooldown_min}m")
+        st.caption(f"Scan: {active_dataset[0].timestamp_utc} · FOMC: {fomc_phase} · News: {'BLACKOUT' if news_blackout else 'Clear'}")
         if newly_logged:
             names = ", ".join(f"{t.asset} ({t.order_type})" for t in newly_logged)
             st.markdown(f'<div class="alert-red"><strong>New Limit Trade(s) Logged:</strong> {html.escape(names)}</div>', unsafe_allow_html=True)
-        if not qualified_snaps:
-            reason = "News blackout active" if news_blackout else "No 3-TF aligned setups meeting adaptive gate"
-            st.markdown(f'<div class="alert-neutral"><strong>{reason}.</strong> Check Brain tab for adaptive thresholds and session stats.</div>', unsafe_allow_html=True)
+        if not display_snaps:
+            reason = "FOMC Blackout active" if fomc_phase == FOMCPhase.BLACKOUT else ("News blackout" if news_blackout else "No aligned setups meeting adaptive gate")
+            st.markdown(f'<div class="alert-neutral"><strong>{reason}.</strong> Check Brain tab for thresholds.</div>', unsafe_allow_html=True)
         else:
-            for snap in qualified_snaps:
+            for snap in fresh_snaps:
                 r = calculate_position_size(capital, snap.sl_distance_points, snap.spec.default_point_value, risk_dec, snap.tp1_distance_price, snap.tp2_distance_price)
                 _, lock_msg, tracked = check_pair_signal_eligibility(snap.asset, journal, cooldown_min)
-                agate = get_adaptive_threshold(snap.asset, mem)
+                agate = get_adaptive_threshold(snap.asset, mem, fomc_phase)
                 is_sel = snap.asset == st.session_state["selected_asset"]
                 render_signal_card(snap, r, is_sel, tracked, lock_msg, agate)
                 lbl = f"✓ Selected: {snap.asset}" if is_sel else f"Inspect {snap.asset}"
@@ -1480,25 +1635,43 @@ def main():
                     st.session_state["selected_asset"] = snap.asset
                     st.session_state["pending_calc_sync"] = snap.asset
                     st.rerun()
+            if stale_snaps:
+                st.markdown("---")
+                st.markdown("##### ⚠ Stale Signals")
+                for snap in stale_snaps:
+                    r = calculate_position_size(capital, snap.sl_distance_points, snap.spec.default_point_value, risk_dec, snap.tp1_distance_price, snap.tp2_distance_price)
+                    _, lock_msg, tracked_raw = check_pair_signal_eligibility(snap.asset, journal, cooldown_min)
+                    agate = get_adaptive_threshold(snap.asset, mem, fomc_phase)
+                    is_sel = snap.asset == st.session_state["selected_asset"]
+                    stale_info = stale_map.get(snap.asset, (False, ""))
+                    tracked_with_stale = dict(tracked_raw) if tracked_raw else {}
+                    tracked_with_stale["_stale"] = stale_info[0]
+                    tracked_with_stale["_stale_msg"] = stale_info[1]
+                    render_signal_card(snap, r, is_sel, tracked_with_stale if tracked_with_stale else None, lock_msg, agate)
+                    lbl = f"✓ Selected: {snap.asset} (Stale)" if is_sel else f"Inspect {snap.asset} (Stale)"
+                    if st.button(lbl, key=f"sel_stale_{snap.asset}", type="secondary" if is_sel else "primary", **_stretch_kwargs(st.button)):
+                        st.session_state["selected_asset"] = snap.asset
+                        st.session_state["pending_calc_sync"] = snap.asset
+                        st.rerun()
 
-        sel_snap = snaps_map.get(st.session_state["selected_asset"], qualified_snaps[0] if qualified_snaps else active_dataset[0])
+        sel_snap = snaps_map.get(st.session_state["selected_asset"], display_snaps[0] if display_snaps else active_dataset[0])
         sel_risk = calculate_position_size(capital, sel_snap.sl_distance_points, sel_snap.spec.default_point_value, risk_dec, sel_snap.tp1_distance_price, sel_snap.tp2_distance_price)
-        rationale = build_audio_rationale(sel_snap, sel_risk, mem)
+        rationale = build_audio_rationale(sel_snap, sel_risk, mem, fomc_phase)
         st.markdown("---")
         st.subheader(f"🎯 Rationale — {sel_snap.asset}")
-        st.text_area("Audio-Style Script", value=rationale, height=175, key=f"rat_{sel_snap.asset}_{st.session_state['scan_tick']}")
+        st.text_area("Audio Script", value=rationale, height=175, key=f"rat_{sel_snap.asset}_{st.session_state['scan_tick']}")
         render_audio_player(rationale)
 
         if blocked_snaps:
             st.markdown("---")
             st.markdown("##### Filtered Out")
             for b in blocked_snaps[:5]:
-                agate = get_adaptive_threshold(b.asset, mem)
+                agate = get_adaptive_threshold(b.asset, mem, fomc_phase)
                 st.markdown(f'<div class="alert-neutral"><strong>{html.escape(b.asset)}</strong> · Score {b.scoring.total_score}/100 (Gate: {agate}) — {html.escape(b.scoring.alignment_summary)}</div>', unsafe_allow_html=True)
 
     # TAB 2: TRACKER
     with tab_trk:
-        st.subheader("Trade Tracker & Anti-Spam Journal")
+        st.subheader("Trade Tracker")
         st.markdown(f'<div class="kpi-grid"><div class="kpi-tile"><div class="kpi-label">Open</div><div class="kpi-value">{len(open_trades)}</div></div><div class="kpi-tile"><div class="kpi-label">TP1 ✓</div><div class="kpi-value">{tp1_hits}</div></div><div class="kpi-tile"><div class="kpi-label">TP2 ✓</div><div class="kpi-value">{tp2_hits}</div></div><div class="kpi-tile"><div class="kpi-label">SL ✕</div><div class="kpi-value">{sl_hits}</div></div></div>', unsafe_allow_html=True)
         if not trades_list:
             st.markdown('<div class="alert-neutral">No trades logged yet.</div>', unsafe_allow_html=True)
@@ -1522,54 +1695,46 @@ def main():
             if st.button("🗑 Reset Journal", key="btn_reset", **_stretch_kwargs(st.button)):
                 save_trade_journal({"trades": [], "scan_count": 0}); st.rerun()
 
-    # TAB 3: ADAPTIVE BRAIN
+    # TAB 3: BRAIN
     with tab_brain:
-        st.subheader("🧠 Adaptive Brain Dashboard")
-        st.caption("Auto-learns from every SL hit and TP win. Adjusts per-asset thresholds and tracks session performance over time.")
-
-        # Current Thresholds
+        st.subheader("🧠 Adaptive Brain + FOMC Status")
+        st.markdown(f'<div class="brain-panel"><div class="brain-title">Current FOMC Phase</div><div style="color:{"#FCA5A5" if fomc_phase != FOMCPhase.NORMAL else "#CBD5E1"};font-weight:700;font-size:1rem;">{html.escape(fomc_msg)}</div></div>', unsafe_allow_html=True)
         st.markdown('<div class="brain-panel"><div class="brain-title">Per-Asset Adaptive Thresholds</div>', unsafe_allow_html=True)
         for asset in ASSET_SPECS:
-            thresh = get_adaptive_threshold(asset, mem)
+            thresh = get_adaptive_threshold(asset, mem, fomc_phase)
             faults = sum(1 for f in mem.get("fault_history", []) if f.get("asset") == asset)
             bar_color = "#EF4444" if thresh > BASE_MIN_SIGNAL_SCORE else "#DC2626"
-            st.markdown(f'<div style="margin-bottom:8px;"><span style="color:#F8FAFC;font-weight:700;">{asset}</span>: <span style="color:{bar_color};font-weight:800;">{thresh}/100</span> (base: {BASE_MIN_SIGNAL_SCORE}) · Recent faults: {faults}</div>', unsafe_allow_html=True)
+            st.markdown(f'<div style="margin-bottom:8px;"><span style="color:#F8FAFC;font-weight:700;">{asset}</span>: <span style="color:{bar_color};font-weight:800;">{thresh}/100</span> · Faults: {faults}</div>', unsafe_allow_html=True)
         st.markdown('</div>', unsafe_allow_html=True)
-
-        # Session Performance
-        st.markdown('<div class="brain-panel"><div class="brain-title">Session Performance Memory</div>', unsafe_allow_html=True)
-        has_session_data = False
+        st.markdown('<div class="brain-panel"><div class="brain-title">Session Performance (incl. FOMC_SESSION)</div>', unsafe_allow_html=True)
+        has_data = False
         for asset in ASSET_SPECS:
             sessions = mem.get("session_stats", {}).get(asset, {})
             if sessions:
-                has_session_data = True
+                has_data = True
                 for sess, stats in sessions.items():
                     w, l = stats.get("wins", 0), stats.get("losses", 0)
                     total = w + l
                     wr = (w / total * 100) if total > 0 else 0
                     color = "#F87171" if wr >= 50 else "#94A3B8"
-                    st.markdown(f'<div style="margin-bottom:4px;"><span style="color:#F8FAFC;font-weight:600;">{asset} · {sess}</span>: <span style="color:{color};font-weight:800;">{w}W / {l}L ({wr:.0f}%)</span></div>', unsafe_allow_html=True)
-        if not has_session_data:
-            st.markdown('<div style="color:#94A3B8;">No session data yet. Complete trades to build pattern memory.</div>', unsafe_allow_html=True)
+                    is_fomc = "🏛️" if sess == "FOMC_SESSION" else ""
+                    st.markdown(f'<div style="margin-bottom:4px;"><span style="color:#F8FAFC;font-weight:600;">{is_fomc} {asset} · {sess}</span>: <span style="color:{color};font-weight:800;">{w}W / {l}L ({wr:.0f}%)</span></div>', unsafe_allow_html=True)
+        if not has_data:
+            st.markdown('<div style="color:#94A3B8;">No session data yet.</div>', unsafe_allow_html=True)
         st.markdown('</div>', unsafe_allow_html=True)
-
-        # Recent Faults
-        st.markdown('<div class="brain-panel"><div class="brain-title">Recent Fault Classifications</div>', unsafe_allow_html=True)
+        st.markdown('<div class="brain-panel"><div class="brain-title">Recent Faults</div>', unsafe_allow_html=True)
         faults = mem.get("fault_history", [])
         if faults:
             for f in reversed(faults[-10:]):
                 st.markdown(f'<div style="margin-bottom:4px;color:#CBD5E1;font-size:.82rem;"><span style="color:#FCA5A5;font-weight:700;">{f.get("asset","")}</span> · {f.get("fault","")} · {f.get("ts","")}</div>', unsafe_allow_html=True)
         else:
-            st.markdown('<div style="color:#94A3B8;">No faults recorded yet.</div>', unsafe_allow_html=True)
+            st.markdown('<div style="color:#94A3B8;">No faults recorded.</div>', unsafe_allow_html=True)
         st.markdown('</div>', unsafe_allow_html=True)
-
-        # News Status
-        st.markdown(f'<div class="brain-panel"><div class="brain-title">News Blackout Status</div><div style="color:{"#FCA5A5" if news_blackout else "#CBD5E1"};font-weight:700;">{html.escape(news_msg)}</div></div>', unsafe_allow_html=True)
 
     # TAB 4: CALCULATOR
     with tab_calc:
-        st.subheader("Dynamic Position Size Calculator")
-        st.markdown('<div class="formula-card"><div class="formula-title">Strict 2% Risk Formula</div><div class="formula-code">Position Size = (Capital × 0.02) / (SL Distance × Point Value)</div></div>', unsafe_allow_html=True)
+        st.subheader("Position Size Calculator")
+        st.markdown('<div class="formula-card"><div class="formula-title">Strict 2% Risk</div><div class="formula-code">Size = (Capital × 0.02) / (SL Dist × Point Value)</div></div>', unsafe_allow_html=True)
         chosen = st.selectbox("Asset", list(ASSET_SPECS.keys()), key="calc_asset")
         apply_pending_calculator_sync(snaps_map)
         spec = ASSET_SPECS[chosen]
@@ -1577,13 +1742,13 @@ def main():
         r1, r2 = st.columns(2)
         with r1:
             c_cap = st.number_input("Capital ($)", min_value=100.0, max_value=10_000_000.0, value=float(st.session_state["account_capital"]), step=500.0, key="c_cap")
-            c_ent = st.number_input(f"Limit Entry", value=float(st.session_state["calc_entry"]), format=f"%.{spec.decimals}f", step=spec.point_size*5.0, key=f"c_ent_{chosen}_{sv}")
+            c_ent = st.number_input("Limit Entry", value=float(st.session_state["calc_entry"]), format=f"%.{spec.decimals}f", step=spec.point_size*5.0, key=f"c_ent_{chosen}_{sv}")
             c_tp1 = st.number_input("TP1", value=float(st.session_state["calc_tp1"]), format=f"%.{spec.decimals}f", step=spec.point_size*5.0, key=f"c_tp1_{chosen}_{sv}")
         with r2:
             c_risk = st.slider("Risk % (≤ 2%)", min_value=0.25, max_value=2.00, value=float(st.session_state["risk_pct"]), step=0.25, format="%.2f%%", key="c_risk")
             c_sl = st.number_input("Stop Loss", value=float(st.session_state["calc_sl"]), format=f"%.{spec.decimals}f", step=spec.point_size*5.0, key=f"c_sl_{chosen}_{sv}")
             c_tp2 = st.number_input("TP2", value=float(st.session_state["calc_tp2"]), format=f"%.{spec.decimals}f", step=spec.point_size*5.0, key=f"c_tp2_{chosen}_{sv}")
-        c_pv = st.number_input(f"Point Value ($/{spec.lot_label}/{spec.point_label})", min_value=0.10, max_value=100_000.0, value=float(st.session_state["calc_point_value"]), step=5.0, format="%.2f", key=f"c_pv_{chosen}_{sv}")
+        c_pv = st.number_input(f"Point Value", min_value=0.10, max_value=100_000.0, value=float(st.session_state["calc_point_value"]), step=5.0, format="%.2f", key=f"c_pv_{chosen}_{sv}")
         direction = "BUY" if c_tp1 >= c_ent else "SELL"
         sl_ok = (direction == "BUY" and c_sl < c_ent) or (direction == "SELL" and c_sl > c_ent)
         if not sl_ok:
@@ -1599,7 +1764,7 @@ def main():
     # TAB 5: MATRIX
     with tab_mat:
         st.subheader("3-TF Scanner Matrix")
-        matrix_df = build_scanner_dataframe(active_dataset, capital, risk_dec, journal, cooldown_min, mem)
+        matrix_df = build_scanner_dataframe(active_dataset, capital, risk_dec, journal, cooldown_min, mem, fomc_phase)
         st.markdown(render_market_table_html(matrix_df), unsafe_allow_html=True)
         with st.expander("Raw DataFrame", expanded=False):
             st.dataframe(matrix_df, hide_index=True, **_stretch_kwargs(st.dataframe))
