@@ -1,22 +1,16 @@
 """
-Regulated Market Trading Signal Dashboard — Limit-Only 3-TF Engine + Adaptive Brain + FOMC Advantage
+Regulated Market Trading Signal Dashboard — Limit-Only 3-TF Engine + Trade Tracker
 Markets : Major Forex (EUR/USD, GBP/USD), Commodities (XAUUSD, USOIL), Indices (DE30)
-Feeds   : Free Twelve Data API (Real Spot FX, Gold, Oil + Economic Calendar)
+Feeds   : Free Twelve Data API (Real Spot FX, Spot XAU/USD, Spot WTI/USD)
         + Yahoo Finance live regulated fallback (incl. Xetra DE30 ^GDAXI)
         + Interactive Demo Mock mode
-Brain   : Auto-learns from SL hits (fault classification + per-asset threshold adjustment)
-        + Session pattern memory (tracks win/loss rate per session per asset)
-        + High-impact news blackout (blocks new limits during volatile events)
-        + THREE-PHASE FOMC ADVANTAGE ENGINE (Pre-Sniper → Blackout → Post-Momentum)
 Scoring : 1H Macro Trend (50) + 15M Momentum/Zone (30) + 3M Entry Trigger (20) = 100
-Rules   : - Signals ONLY when ALL 3 timeframes align AND Total Score >= adaptive gate
+Rules   : - Signals ONLY when ALL 3 timeframes align AND Total Score >= 70
         - Generates LIMIT TRADES ONLY (BUY LIMIT / SELL LIMIT at 3M FVG/OB)
         - Tracks every generated trade per pair (Limit Fill -> TP1 ✓ / TP2 ✓ / SL ✕)
-        - Auto-archives TP2 wins; tags stale/unfilled signals with ⚠ warning
         - Strict Anti-Spam Lock per pair while a trade is open + post-close cooldown
 Risk    : Hard-capped Stop Loss <= 2.00% of Total Account Capital
         - ATR-Capped SL to prevent unrecoverable gambling-like losses
-        - FOMC Phase 3 applies 2x ATR SL + reduced size to keep dollar risk at exactly 2%
         - Auto-rejects trades where safe lot size rounds to 0.00
 """
 from __future__ import annotations
@@ -28,7 +22,7 @@ import time
 import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 import pandas as pd
@@ -39,74 +33,69 @@ import streamlit.components.v1 as components
 # 1. CORE CONSTANTS & REGULATED MARKET WHITELIST (NO SYNTHETIC / NO OTC)
 # -----------------------------------------------------------------------------
 MAX_RISK_PCT = 0.02
-BASE_MIN_SIGNAL_SCORE = 70
+MIN_SIGNAL_SCORE = 70
 WEIGHT_1H_MAX, WEIGHT_15M_MAX, WEIGHT_3M_MAX = 50, 30, 20
 MIN_1H_ALIGN, MIN_15M_ALIGN, MIN_3M_ALIGN = 25, 15, 10
 PENDING_LIMIT_EXPIRY_SEC = 4 * 3600
-STALE_PENDING_SEC = 2 * 3600
-STALE_ACTIVE_SEC = 6 * 3600
 DISCLAIMER_TEXT = "For educational purposes on regulated markets only. No synthetic/OTC pairs."
 JOURNAL_FILE = Path(__file__).with_name("trade_journal.json")
-ADAPTIVE_MEMORY_FILE = Path(__file__).with_name("adaptive_memory.json")
-NEWS_BLACKOUT_MINUTES = 60
-
-# FOMC Three-Phase Timing (minutes relative to event timestamp)
-FOMC_PRE_SNIPER_MIN = 30     # Start pre-sniper phase 30 min before FOMC
-FOMC_BLACKOUT_PRE_MIN = 15   # Full blackout starts 15 min before
-FOMC_BLACKOUT_POST_MIN = 15  # Full blackout ends 15 min after
-FOMC_MOMENTUM_WINDOW_MIN = 60  # Post-momentum capture window after blackout ends
 
 FORBIDDEN_KEYWORDS = (
     "OTC ", "SYNTHETIC ", "VOLATILITY ", "BOOM ", "CRASH ",
     "STEP INDEX ", "JUMP ", "R_10 ", "R_25 ", "R_50 ", "R_75 ", "R_100 ", "DERIV ", "BINARY ",
 )
 
-SESSION_WINDOWS = {
-    "ASIAN":          (0, 8),
-    "LONDON":         (7, 16),
-    "NY":             (12, 21),
-    "LDN_NY_OVERLAP": (12, 16),
-}
-
 
 @dataclass(frozen=True)
 class AssetSpec:
-    symbol: str; category: str; venue: str; twelve_symbol: Optional[str]
-    yahoo_ticker: str; decimals: int; point_label: str; point_size: float
-    default_point_value: float; lot_label: str; spread_pts: float
-    min_sl_pts: float; max_sl_pts: float; sniper_buffer_pts: float; mt5_basis_note: str
+    symbol: str
+    category: str
+    venue: str
+    twelve_symbol: Optional[str]
+    yahoo_ticker: str
+    decimals: int
+    point_label: str
+    point_size: float
+    default_point_value: float
+    lot_label: str
+    spread_pts: float
+    min_sl_pts: float
+    max_sl_pts: float
+    sniper_buffer_pts: float
+    mt5_basis_note: str
 
 
 ASSET_SPECS: Dict[str, AssetSpec] = {
     "EUR/USD": AssetSpec(
         "EUR/USD", "Major Forex", "Regulated Interbank FX", "EUR/USD", "EURUSD=X",
         5, "pips", 0.0001, 10.0, "Standard Lots", 0.6, 12.0, 45.0, 1.5,
-        "Twelve Data real-time interbank FX matches MT5 tightly.",
+        "Twelve Data real-time interbank FX matches MT5 tightly (typically within 0.5–2 pips).",
     ),
     "GBP/USD": AssetSpec(
         "GBP/USD", "Major Forex", "Regulated Interbank FX", "GBP/USD", "GBPUSD=X",
         5, "pips", 0.0001, 10.0, "Standard Lots", 0.9, 14.0, 50.0, 2.0,
-        "Twelve Data real-time interbank FX matches MT5 tightly.",
+        "Twelve Data real-time interbank FX matches MT5 tightly (typically within 0.5–3 pips).",
     ),
     "XAUUSD": AssetSpec(
         "XAUUSD", "Commodities", "Spot Gold / CME Regulated", "XAU/USD", "GC=F",
         2, "pts ($1)", 1.0, 100.0, "Standard Lots (100 oz)", 0.25, 5.0, 26.0, 0.8,
-        "Twelve Data streams real Spot Gold; fallback uses COMEX Futures.",
+        "With Twelve Data API, XAUUSD streams real Spot Gold (XAU/USD) matching MT5 closely; fallback uses COMEX Gold Futures (GC=F).",
     ),
     "USOIL": AssetSpec(
         "USOIL", "Commodities", "Spot WTI / NYMEX Regulated", "WTI/USD", "CL=F",
         2, "ticks ($0.01)", 0.01, 10.0, "Standard Lots (1,000 bbl)", 3.0, 28.0, 130.0, 3.0,
-        "Twelve Data streams real Spot WTI; fallback uses NYMEX Futures.",
+        "With Twelve Data API, USOIL streams real Spot WTI Crude (WTI/USD); fallback uses NYMEX WTI Futures (CL=F).",
     ),
     "DE30": AssetSpec(
         "DE30", "Indices", "Xetra / Frankfurt Regulated DAX", None, "^GDAXI",
         1, "index pts", 1.0, 25.0, "Contracts", 1.2, 22.0, 100.0, 2.5,
-        "Streams regulated Xetra Cash DAX (^GDAXI).",
+        "Streams regulated Xetra Cash DAX (^GDAXI). OFFSET REQUIRED: Cash index differs from MT5 CFD futures-adjusted price. Calibrate in Settings.",
     ),
 }
 
 
 def validate_regulated_market(symbol: str) -> Tuple[bool, str]:
+    """Approves ONLY real, regulated markets; blocks all synthetic/OTC symbols."""
     cleaned = symbol.strip().upper()
     if not cleaned:
         return False, "Enter a ticker symbol to validate."
@@ -120,102 +109,420 @@ def validate_regulated_market(symbol: str) -> Tuple[bool, str]:
 
 
 # -----------------------------------------------------------------------------
-# 2. FOMC THREE-PHASE ENGINE
+# 2. DATA MODELS: 3-TF SCORING, LIMIT TRADES & PERSISTENT TRADE TRACKER
 # -----------------------------------------------------------------------------
-class FOMCPhase:
-    NORMAL = "NORMAL"
-    PRE_SNIPER = "PRE_FOMC_SNIPER"
-    BLACKOUT = "FOMC_BLACKOUT"
-    POST_MOMENTUM = "POST_FOMC_MOMENTUM"
+@dataclass
+class TimeframeBreakdown:
+    score_1h: int
+    score_15m: int
+    score_3m: int
+    detail_1h: str
+    detail_15m: str
+    detail_3m: str
+    limit_zone_desc: str = "3M Order Block / FVG Retest"
+    subscores_1h: List[Tuple[str, int, int]] = field(default_factory=list)
+    subscores_15m: List[Tuple[str, int, int]] = field(default_factory=list)
+    subscores_3m: List[Tuple[str, int, int]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.score_1h = max(0, min(WEIGHT_1H_MAX, int(self.score_1h)))
+        self.score_15m = max(0, min(WEIGHT_15M_MAX, int(self.score_15m)))
+        self.score_3m = max(0, min(WEIGHT_3M_MAX, int(self.score_3m)))
+
+    @property
+    def total_score(self) -> int:
+        return self.score_1h + self.score_15m + self.score_3m
+
+    @property
+    def all_3_tfs_aligned(self) -> bool:
+        """Mandatory 3-timeframe confluence check before ANY limit trade is generated."""
+        return (
+            self.score_1h >= MIN_1H_ALIGN
+            and self.score_15m >= MIN_15M_ALIGN
+            and self.score_3m >= MIN_3M_ALIGN
+            and self.total_score >= MIN_SIGNAL_SCORE
+        )
+
+    @property
+    def alignment_summary(self) -> str:
+        missing = []
+        if self.score_1h < MIN_1H_ALIGN:
+            missing.append(f"1H ({self.score_1h}/{WEIGHT_1H_MAX} < {MIN_1H_ALIGN})")
+        if self.score_15m < MIN_15M_ALIGN:
+            missing.append(f"15M ({self.score_15m}/{WEIGHT_15M_MAX} < {MIN_15M_ALIGN})")
+        if self.score_3m < MIN_3M_ALIGN:
+            missing.append(f"3M ({self.score_3m}/{WEIGHT_3M_MAX} < {MIN_3M_ALIGN})")
+        if not missing and self.total_score < MIN_SIGNAL_SCORE:
+            return f"Total score {self.total_score}/100 below 70 gate"
+        if missing:
+            return "Awaiting TF alignment: " + " · ".join(missing)
+        return "ALL 3 TIMEFRAMES ALIGNED (≥ 70)"
 
 
-def _parse_fomc_datetime(date_str: str) -> Optional[datetime]:
-    """Parse Twelve Data economic calendar date string to UTC datetime."""
+@dataclass
+class MarketSnapshot:
+    asset: str
+    bias: str
+    live_price: float
+    limit_entry: float
+    stop_loss: float
+    tp1: float
+    tp2: float
+    adx_1h: float
+    rsi_15m: float
+    scoring: TimeframeBreakdown
+    timestamp_utc: str
+    feed_source: str = "LIVE"
+    market_state: str = "REGULAR"
+    candle_high: Optional[float] = None
+    candle_low: Optional[float] = None
+    atr_15m: float = 0.0
+
+    def __post_init__(self) -> None:
+        ok, msg = validate_regulated_market(self.asset)
+        if not ok:
+            raise ValueError(msg)
+
+    @property
+    def spec(self) -> AssetSpec:
+        return ASSET_SPECS[self.asset]
+
+    @property
+    def order_type(self) -> str:
+        return "BUY LIMIT" if self.bias == "BUY" else "SELL LIMIT"
+
+    @property
+    def sl_distance_price(self) -> float:
+        return abs(self.limit_entry - self.stop_loss)
+
+    @property
+    def sl_distance_points(self) -> float:
+        return round(self.sl_distance_price / self.spec.point_size, 2)
+
+    @property
+    def tp1_distance_price(self) -> float:
+        return abs(self.tp1 - self.limit_entry)
+
+    @property
+    def tp2_distance_price(self) -> float:
+        return abs(self.tp2 - self.limit_entry)
+
+    @property
+    def rr_tp1(self) -> float:
+        return self.tp1_distance_price / self.sl_distance_price if self.sl_distance_price > 0 else 0.0
+
+    @property
+    def rr_tp2(self) -> float:
+        return self.tp2_distance_price / self.sl_distance_price if self.sl_distance_price > 0 else 0.0
+
+    def distance_to_limit_pts(self) -> float:
+        return round(abs(self.live_price - self.limit_entry) / self.spec.point_size, 2)
+
+    def limit_proximity_label(self) -> str:
+        dist = self.distance_to_limit_pts()
+        if dist <= self.spec.sniper_buffer_pts * 1.25:
+            return f"AT LIMIT ZONE (within {dist:g} {self.spec.point_label})"
+        return f"LIMIT PENDING ({dist:g} {self.spec.point_label} from live price)"
+
+
+@dataclass
+class RiskCalculation:
+    capital: float
+    risk_pct: float
+    max_dollar_risk: float
+    sl_distance_points: float
+    point_value: float
+    exact_position_size: float
+    safe_position_size: float
+    actual_dollar_risk: float
+    actual_risk_pct: float
+    rr_tp1: float
+    rr_tp2: float
+    profit_tp1: float
+    profit_tp2: float
+    formula_expression: str
+    is_valid: bool
+    warning_note: str = ""
+
+
+def calculate_position_size(
+    capital: float,
+    sl_distance_points: float,
+    asset_point_value: float,
+    risk_pct: float = MAX_RISK_PCT,
+    tp1_distance_price: Optional[float] = None,
+    tp2_distance_price: Optional[float] = None,
+) -> RiskCalculation:
+    """
+    Strict Position Size Formula:
+    Position Size = (Capital * 0.02) / (SL Distance * Asset Point Value)
+    Hard-caps risk at 2.00% and floors lot size to 0.01 so actual risk NEVER exceeds 2%.
+    """
+    capped_risk = min(max(float(risk_pct), 0.0005), MAX_RISK_PCT)
+    safe_cap = max(0.0, float(capital))
+    max_risk_usd = safe_cap * capped_risk
+    denom = float(sl_distance_points) * float(asset_point_value)
+    rr1 = (tp1_distance_price / sl_distance_points) if (tp1_distance_price and sl_distance_points > 0) else 0.0
+    rr2 = (tp2_distance_price / sl_distance_points) if (tp2_distance_price and sl_distance_points > 0) else 0.0
+
+    if safe_cap <= 0 or sl_distance_points <= 0 or asset_point_value <= 0:
+        return RiskCalculation(
+            safe_cap, capped_risk, max_risk_usd, max(0.0, sl_distance_points), max(0.0, asset_point_value),
+            0.0, 0.0, 0.0, 0.0, rr1, rr2, 0.0, 0.0,
+            "Enter positive Capital, SL Distance, and Point Value.", False,
+            "All inputs (Capital, SL Distance, Asset Point Value) must be greater than zero.",
+        )
+
+    exact = (safe_cap * capped_risk) / denom
+    safe_size = math.floor(exact * 100.0) / 100.0
+    actual_usd = safe_size * denom
+    actual_pct = actual_usd / safe_cap if safe_cap > 0 else 0.0
+
+    factor_lbl = "0.02" if abs(capped_risk - 0.02) < 1e-9 else f"{capped_risk:.4f}"
+    expr = (
+        f"Position Size = (${safe_cap:,.2f} × {factor_lbl}) / ({sl_distance_points:.2f} × ${asset_point_value:,.2f}) "
+        f"= ${max_risk_usd:,.2f} / ${denom:,.2f} = {exact:.4f} → {safe_size:.2f} lots (floored for ≤ 2% cap)"
+    )
+    warn = (
+        "Exact lot size is below 0.01 at this contract point value. To stay strictly ≤ 2% risk, "
+        "do not round up — adjust capital, tighten SL, or match your broker's micro-contract point value."
+        if (safe_size == 0.0 and exact > 0.0) else ""
+    )
+    return RiskCalculation(
+        safe_cap, capped_risk, max_risk_usd, sl_distance_points, asset_point_value,
+        exact, safe_size, actual_usd, actual_pct, rr1, rr2,
+        safe_size * sl_distance_points * rr1 * asset_point_value,
+        safe_size * sl_distance_points * rr2 * asset_point_value,
+        expr, True, warn,
+    )
+
+
+# -----------------------------------------------------------------------------
+# 3. PERSISTENT PER-PAIR TRADE TRACKER & ANTI-SPAM ENGINE
+# -----------------------------------------------------------------------------
+@dataclass
+class TradeRecord:
+    trade_id: str
+    asset: str
+    bias: str
+    order_type: str
+    feed_source: str
+    created_at_utc: str
+    created_ts: float
+    limit_entry: float
+    stop_loss: float
+    tp1: float
+    tp2: float
+    confidence_score: int
+    score_1h: int
+    score_15m: int
+    score_3m: int
+    capital_base: float
+    safe_lot_size: float
+    risk_usd: float
+    rr_tp1: float
+    rr_tp2: float
+    limit_filled: bool = False
+    filled_at_utc: str = ""
+    tp1_hit: bool = False
+    tp1_hit_at_utc: str = ""
+    tp2_hit: bool = False
+    tp2_hit_at_utc: str = ""
+    sl_hit: bool = False
+    sl_hit_at_utc: str = ""
+    status: str = "PENDING LIMIT"
+    closed_at_utc: str = ""
+    closed_ts: float = 0.0
+
+    @property
+    def is_open(self) -> bool:
+        return self.status in ("PENDING LIMIT", "ACTIVE")
+
+
+def _now_utc_str() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def load_trade_journal() -> Dict[str, object]:
+    """Loads persistent trade journal from local JSON file with safe fallback."""
+    if "trade_journal" in st.session_state and isinstance(st.session_state["trade_journal"], dict):
+        return st.session_state["trade_journal"]
+    default_state: Dict[str, object] = {"trades": [], "scan_count": 0}
     try:
-        return datetime.strptime(date_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-    except (ValueError, TypeError):
+        if JOURNAL_FILE.exists():
+            raw = json.loads(JOURNAL_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("trades"), list):
+                st.session_state["trade_journal"] = raw
+                return raw
+    except Exception:
+        pass
+    st.session_state["trade_journal"] = default_state
+    return default_state
+
+
+def save_trade_journal(journal: Dict[str, object]) -> None:
+    """Persists trade journal to session_state and local JSON file."""
+    st.session_state["trade_journal"] = journal
+    try:
+        JOURNAL_FILE.write_text(json.dumps(journal, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def create_trade_from_snapshot(snap: MarketSnapshot, capital: float, risk_dec: float) -> Optional[TradeRecord]:
+    """Creates a tracked Limit Trade record from a verified 3-TF aligned snapshot."""
+    r = calculate_position_size(
+        capital, snap.sl_distance_points, snap.spec.default_point_value,
+        risk_dec, snap.tp1_distance_price, snap.tp2_distance_price,
+    )
+    # RECOVERABILITY GATE: Reject if position size is below minimum viable lot
+    if r.safe_position_size <= 0.0:
         return None
 
+    now_ts = time.time()
+    now_str = _now_utc_str()
+    at_zone = snap.distance_to_limit_pts() <= snap.spec.sniper_buffer_pts * 1.25
 
-def get_fomc_phase(api_key: str) -> Tuple[str, str, Optional[datetime]]:
+    return TradeRecord(
+        trade_id=f"{snap.asset.replace('/', '')}-{int(now_ts)}",
+        asset=snap.asset,
+        bias=snap.bias,
+        order_type=snap.order_type,
+        feed_source=snap.feed_source,
+        created_at_utc=now_str,
+        created_ts=now_ts,
+        limit_entry=snap.limit_entry,
+        stop_loss=snap.stop_loss,
+        tp1=snap.tp1,
+        tp2=snap.tp2,
+        confidence_score=snap.scoring.total_score,
+        score_1h=snap.scoring.score_1h,
+        score_15m=snap.scoring.score_15m,
+        score_3m=snap.scoring.score_3m,
+        capital_base=capital,
+        safe_lot_size=r.safe_position_size,
+        risk_usd=r.actual_dollar_risk,
+        rr_tp1=snap.rr_tp1,
+        rr_tp2=snap.rr_tp2,
+        limit_filled=at_zone,
+        filled_at_utc=now_str if at_zone else "",
+        status="ACTIVE" if at_zone else "PENDING LIMIT",
+    )
+
+
+def evaluate_trade_against_market(trade: TradeRecord, snap: MarketSnapshot) -> bool:
     """
-    Determines current FOMC phase. Returns (phase, description, next_event_time).
-    Falls back to NORMAL if no API key or no upcoming FOMC found.
+    Monitors an open trade against fresh live candle extremes (or live price tick)
+    and ticks Limit Fill, TP1 ✓, TP2 ✓, SL ✕, or Expiry automatically.
+    Returns True if any state changed.
     """
-    if not api_key:
-        return FOMCPhase.NORMAL, "No API key — FOMC engine disabled", None
-    try:
-        url = (
-            f"https://api.twelvedata.com/economic_calendar?"
-            f"apikey={urllib.parse.quote(api_key)}&country=US"
-            f"&importance=high&limit=20"
-        )
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        if "events" not in data:
-            return FOMCPhase.NORMAL, "No FOMC events found", None
+    if not trade.is_open:
+        return False
+    changed = False
+    now_str = _now_utc_str()
+    now_ts = time.time()
+    live = snap.live_price
+    hi = max(live, snap.candle_high) if snap.candle_high is not None else live
+    lo = min(live, snap.candle_low) if snap.candle_low is not None else live
+    is_buy = trade.bias == "BUY"
 
-        now = datetime.now(timezone.utc)
-        fomc_event = None
-        for event in data["events"]:
-            title = event.get("title", "").upper()
-            if "FOMC" in title or "FEDERAL FUNDS RATE" in title or "INTEREST RATE DECISION" in title:
-                evt_time = _parse_fomc_datetime(event.get("date", ""))
-                if evt_time and abs((evt_time - now).total_seconds()) < (FOMC_MOMENTUM_WINDOW_MIN + FOMC_BLACKOUT_POST_MIN + FOMC_BLACKOUT_PRE_MIN + FOMC_PRE_SNIPER_MIN) * 60:
-                    fomc_event = evt_time
-                    break
+    # Stage 1: Pending Limit Fill Check
+    if trade.status == "PENDING LIMIT":
+        if (now_ts - trade.created_ts) > PENDING_LIMIT_EXPIRY_SEC:
+            trade.status = "EXPIRED"
+            trade.closed_at_utc = now_str
+            trade.closed_ts = now_ts
+            return True
+        if is_buy:
+            if lo <= trade.stop_loss and trade.limit_entry > lo:
+                trade.status = "EXPIRED"
+                trade.closed_at_utc = now_str
+                trade.closed_ts = now_ts
+                return True
+            if lo <= trade.limit_entry <= hi or live <= trade.limit_entry:
+                trade.limit_filled = True
+                trade.filled_at_utc = now_str
+                trade.status = "ACTIVE"
+                changed = True
+        else:
+            if hi >= trade.stop_loss and trade.limit_entry < hi:
+                trade.status = "EXPIRED"
+                trade.closed_at_utc = now_str
+                trade.closed_ts = now_ts
+                return True
+            if lo <= trade.limit_entry <= hi or live >= trade.limit_entry:
+                trade.limit_filled = True
+                trade.filled_at_utc = now_str
+                trade.status = "ACTIVE"
+                changed = True
 
-        if fomc_event is None:
-            return FOMCPhase.NORMAL, "✅ No FOMC in active window", None
+    # Stage 2: Active Trade TP1 ✓ / TP2 ✓ / SL ✕ Check
+    if trade.status == "ACTIVE":
+        if is_buy:
+            if hi >= trade.tp1 and not trade.tp1_hit:
+                trade.tp1_hit = True
+                trade.tp1_hit_at_utc = now_str
+                changed = True
+            if hi >= trade.tp2 and not trade.tp2_hit:
+                trade.tp2_hit = True
+                trade.tp2_hit_at_utc = now_str
+                trade.status = "CLOSED TP2"
+                trade.closed_at_utc = now_str
+                trade.closed_ts = now_ts
+                changed = True
+            if lo <= trade.stop_loss and trade.status == "ACTIVE":
+                trade.sl_hit = True
+                trade.sl_hit_at_utc = now_str
+                trade.status = "CLOSED SL"
+                trade.closed_at_utc = now_str
+                trade.closed_ts = now_ts
+                changed = True
+        else:
+            if lo <= trade.tp1 and not trade.tp1_hit:
+                trade.tp1_hit = True
+                trade.tp1_hit_at_utc = now_str
+                changed = True
+            if lo <= trade.tp2 and not trade.tp2_hit:
+                trade.tp2_hit = True
+                trade.tp2_hit_at_utc = now_str
+                trade.status = "CLOSED TP2"
+                trade.closed_at_utc = now_str
+                trade.closed_ts = now_ts
+                changed = True
+            if hi >= trade.stop_loss and trade.status == "ACTIVE":
+                trade.sl_hit = True
+                trade.sl_hit_at_utc = now_str
+                trade.status = "CLOSED SL"
+                trade.closed_at_utc = now_str
+                trade.closed_ts = now_ts
+                changed = True
+    return changed
 
-        delta_sec = (fomc_event - now).total_seconds()
-        delta_min = delta_sec / 60.0
 
-        # Phase 2: Full Blackout (-15 min to +15 min)
-        if -FOMC_BLACKOUT_POST_MIN <= delta_min <= FOMC_BLACKOUT_PRE_MIN:
-            return FOMCPhase.BLACKOUT, f"🔴 FOMC BLACKOUT: Rate decision {'in' if delta_min > 0 else ''}{abs(int(delta_min))}m — ALL signals paused", fomc_event
-
-        # Phase 1: Pre-FOMC Sniper (-45 min to -15 min)
-        if -(FOMC_PRE_SNIPER_MIN + FOMC_BLACKOUT_PRE_MIN) <= delta_min < -FOMC_BLACKOUT_PRE_MIN:
-            mins_until = abs(int(delta_min))
-            return FOMCPhase.PRE_SNIPER, f"🎯 PRE-FOMC SNIPER: {mins_until}m until blackout — widened buffers, max 1 pair", fomc_event
-
-        # Phase 3: Post-FOMC Momentum (+15 min to +75 min)
-        if FOMC_BLACKOUT_POST_MIN < delta_min <= (FOMC_BLACKOUT_POST_MIN + FOMC_MOMENTUM_WINDOW_MIN):
-            mins_elapsed = int(delta_min) - FOMC_BLACKOUT_POST_MIN
-            return FOMCPhase.POST_MOMENTUM, f"📈 POST-FOMC MOMENTUM: {mins_elapsed}m since release — lowered gate, 2× ATR SL", fomc_event
-
-        return FOMCPhase.NORMAL, f"Next FOMC: {fomc_event.strftime('%b %d %H:%M UTC')}", fomc_event
-
-    except Exception as exc:
-        return FOMCPhase.NORMAL, f"FOMC check failed ({exc})", None
+def sync_journal_with_markets(
+    journal: Dict[str, object], snaps_map: Dict[str, MarketSnapshot]
+) -> int:
+    """Evaluates all open trades in the journal against latest market snapshots."""
+    updates = 0
+    for t_dict in journal.get("trades", []):
+        asset = t_dict.get("asset", "")
+        if asset not in snaps_map:
+            continue
+        trade = TradeRecord(**t_dict)
+        if evaluate_trade_against_market(trade, snaps_map[asset]):
+            t_dict.update(asdict(trade))
+            updates += 1
+    return updates
 
 
-def get_fomc_sl_multiplier(phase: str) -> float:
-    """Returns ATR multiplier for SL calculation based on FOMC phase."""
-    if phase == FOMCPhase.PRE_SNIPER:
-        return 1.0   # Tighter SL pre-release
-    if phase == FOMCPhase.POST_MOMENTUM:
-        return 2.0   # Wider SL post-release to survive volatility
-    return 1.5       # Normal ATR cap
-
-
-def get_fomc_gate_adjustment(phase: str) -> int:
-    """Returns score threshold adjustment for FOMC phase."""
-    if phase == FOMCPhase.POST_MOMENTUM:
-        return -5    # Lower gate to catch post-FOMC trend
-    if phase == FOMCPhase.PRE_SNIPER:
-        return 5     # Higher gate pre-FOMC (only best setups)
-    return 0
-
-
-def get_fomc_max_concurrent(phase: str) -> int:
-    """Returns max concurrent open pairs during FOMC phases."""
-    if phase == FOMCPhase.PRE_SNIPER:
-        return 1     # Only one pre-FOMC sniper trade
-    if phase == FOMCPhase.POST_MOMENTUM:
-        return 2     # Slightly conservative post-release
+def check_pair_signal_eligibility(
+    asset: str, journal: Dict[str, object], cooldown_minutes: int
+) -> Tuple[bool, str, Optional[dict]]:
+    """
+    Anti-spam per-pair lock:
+    1) Blocks duplicate signals if pair has ANY open trade (PENDING LIMIT or ACTIVE).
+    2) Enforces post-close cooldown after TP2 / SL / Expiry to prevent rapid re-spamming.
+    "onservative post-release
     return 3         # Normal
 
 
