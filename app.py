@@ -523,6 +523,267 @@ def check_pair_signal_eligibility(
     1) Blocks duplicate signals if pair has ANY open trade (PENDING LIMIT or ACTIVE).
     2) Enforces post-close cooldown after TP2 / SL / Expiry to prevent rapid re-spamming.
     """
+    trades = journal.get( sl_distance_points) if (tp1_distance_price and sl_distance_points > 0) else 0.0
+    rr2 = (tp2_distance_price / sl_distance_points) if (tp2_distance_price and sl_distance_points > 0) else 0.0
+
+    if safe_cap <= 0 or sl_distance_points <= 0 or asset_point_value <= 0:
+        return RiskCalculation(
+            safe_cap, capped_risk, max_risk_usd, max(0.0, sl_distance_points), max(0.0, asset_point_value),
+            0.0, 0.0, 0.0, 0.0, rr1, rr2, 0.0, 0.0,
+            "Enter positive Capital, SL Distance, and Point Value.", False,
+            "All inputs (Capital, SL Distance, Asset Point Value) must be greater than zero.",
+        )
+
+    exact = (safe_cap * capped_risk) / denom
+    safe_size = math.floor(exact * 100.0) / 100.0
+    actual_usd = safe_size * denom
+    actual_pct = actual_usd / safe_cap if safe_cap > 0 else 0.0
+
+    factor_lbl = "0.02" if abs(capped_risk - 0.02) < 1e-9 else f"{capped_risk:.4f}"
+    expr = (
+        f"Position Size = (${safe_cap:,.2f} x {factor_lbl}) / ({sl_distance_points:.2f} x ${asset_point_value:,.2f}) "
+        f"= ${max_risk_usd:,.2f} / ${denom:,.2f} = {exact:.4f} -> {safe_size:.2f} lots (floored for <= 2% cap)"
+    )
+    warn = (
+        "Exact lot size is below 0.01 at this contract point value. To stay strictly <= 2% risk, "
+        "do not round up - adjust capital, tighten SL, or match your broker's micro-contract point value."
+        if (safe_size == 0.0 and exact > 0.0) else ""
+    )
+    return RiskCalculation(
+        safe_cap, capped_risk, max_risk_usd, sl_distance_points, asset_point_value,
+        exact, safe_size, actual_usd, actual_pct, rr1, rr2,
+        safe_size * sl_distance_points * rr1 * asset_point_value,
+        safe_size * sl_distance_points * rr2 * asset_point_value,
+        expr, True, warn,
+    )
+
+
+# -----------------------------------------------------------------------------
+# 3. PERSISTENT PER-PAIR TRADE TRACKER & ANTI-SPAM ENGINE
+# -----------------------------------------------------------------------------
+@dataclass
+class TradeRecord:
+    trade_id: str
+    asset: str
+    bias: str
+    order_type: str
+    feed_source: str
+    created_at_utc: str
+    created_ts: float
+    limit_entry: float
+    stop_loss: float
+    tp1: float
+    tp2: float
+    confidence_score: int
+    score_1h: int
+    score_15m: int
+    score_3m: int
+    capital_base: float
+    safe_lot_size: float
+    risk_usd: float
+    rr_tp1: float
+    rr_tp2: float
+    limit_filled: bool = False
+    filled_at_utc: str = ""
+    tp1_hit: bool = False
+    tp1_hit_at_utc: str = ""
+    tp2_hit: bool = False
+    tp2_hit_at_utc: str = ""
+    sl_hit: bool = False
+    sl_hit_at_utc: str = ""
+    status: str = "PENDING LIMIT"
+    closed_at_utc: str = ""
+    closed_ts: float = 0.0
+
+    @property
+    def is_open(self) -> bool:
+        return self.status in ("PENDING LIMIT", "ACTIVE")
+
+
+def _now_utc_str() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def load_trade_journal() -> Dict[str, object]:
+    """Loads persistent trade journal from local JSON file with safe fallback."""
+    if "trade_journal" in st.session_state and isinstance(st.session_state["trade_journal"], dict):
+        return st.session_state["trade_journal"]
+    default_state: Dict[str, object] = {"trades": [], "scan_count": 0}
+    try:
+        if JOURNAL_FILE.exists():
+            raw = json.loads(JOURNAL_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("trades"), list):
+                st.session_state["trade_journal"] = raw
+                return raw
+    except Exception:
+        pass
+    st.session_state["trade_journal"] = default_state
+    return default_state
+
+
+def save_trade_journal(journal: Dict[str, object]) -> None:
+    """Persists trade journal to session_state and local JSON file."""
+    st.session_state["trade_journal"] = journal
+    try:
+        JOURNAL_FILE.write_text(json.dumps(journal, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def create_trade_from_snapshot(snap: MarketSnapshot, capital: float, risk_dec: float) -> Optional[TradeRecord]:
+    """Creates a tracked Limit Trade record from a verified 3-TF aligned snapshot."""
+    r = calculate_position_size(
+        capital, snap.sl_distance_points, snap.spec.default_point_value,
+        risk_dec, snap.tp1_distance_price, snap.tp2_distance_price,
+    )
+    # RECOVERABILITY GATE: Reject if position size is below minimum viable lot
+    if r.safe_position_size <= 0.0:
+        return None
+
+    now_ts = time.time()
+    now_str = _now_utc_str()
+    at_zone = snap.distance_to_limit_pts() <= snap.spec.sniper_buffer_pts * 1.25
+
+    return TradeRecord(
+        trade_id=f"{snap.asset.replace('/', '')}-{int(now_ts)}",
+        asset=snap.asset,
+        bias=snap.bias,
+        order_type=snap.order_type,
+        feed_source=snap.feed_source,
+        created_at_utc=now_str,
+        created_ts=now_ts,
+        limit_entry=snap.limit_entry,
+        stop_loss=snap.stop_loss,
+        tp1=snap.tp1,
+        tp2=snap.tp2,
+        confidence_score=snap.scoring.total_score,
+        score_1h=snap.scoring.score_1h,
+        score_15m=snap.scoring.score_15m,
+        score_3m=snap.scoring.score_3m,
+        capital_base=capital,
+        safe_lot_size=r.safe_position_size,
+        risk_usd=r.actual_dollar_risk,
+        rr_tp1=snap.rr_tp1,
+        rr_tp2=snap.rr_tp2,
+        limit_filled=at_zone,
+        filled_at_utc=now_str if at_zone else "",
+        status="ACTIVE" if at_zone else "PENDING LIMIT",
+    )
+
+
+def evaluate_trade_against_market(trade: TradeRecord, snap: MarketSnapshot) -> bool:
+    """
+    Monitors an open trade against fresh live candle extremes (or live price tick)
+    and ticks Limit Fill, TP1, TP2, SL, or Expiry automatically.
+    Returns True if any state changed.
+    """
+    if not trade.is_open:
+        return False
+    changed = False
+    now_str = _now_utc_str()
+    now_ts = time.time()
+    live = snap.live_price
+    hi = max(live, snap.candle_high) if snap.candle_high is not None else live
+    lo = min(live, snap.candle_low) if snap.candle_low is not None else live
+    is_buy = trade.bias == "BUY"
+
+    # Stage 1: Pending Limit Fill Check
+    if trade.status == "PENDING LIMIT":
+        if (now_ts - trade.created_ts) > PENDING_LIMIT_EXPIRY_SEC:
+            trade.status = "EXPIRED"
+            trade.closed_at_utc = now_str
+            trade.closed_ts = now_ts
+            return True
+        if is_buy:
+            if lo <= trade.stop_loss and trade.limit_entry > lo:
+                trade.status = "EXPIRED"
+                trade.closed_at_utc = now_str
+                trade.closed_ts = now_ts
+                return True
+            if lo <= trade.limit_entry <= hi or live <= trade.limit_entry:
+                trade.limit_filled = True
+                trade.filled_at_utc = now_str
+                trade.status = "ACTIVE"
+                changed = True
+        else:
+            if hi >= trade.stop_loss and trade.limit_entry < hi:
+                trade.status = "EXPIRED"
+                trade.closed_at_utc = now_str
+                trade.closed_ts = now_ts
+                return True
+            if lo <= trade.limit_entry <= hi or live >= trade.limit_entry:
+                trade.limit_filled = True
+                trade.filled_at_utc = now_str
+                trade.status = "ACTIVE"
+                changed = True
+
+    # Stage 2: Active Trade TP1 / TP2 / SL Check
+    if trade.status == "ACTIVE":
+        if is_buy:
+            if hi >= trade.tp1 and not trade.tp1_hit:
+                trade.tp1_hit = True
+                trade.tp1_hit_at_utc = now_str
+                changed = True
+            if hi >= trade.tp2 and not trade.tp2_hit:
+                trade.tp2_hit = True
+                trade.tp2_hit_at_utc = now_str
+                trade.status = "CLOSED TP2"
+                trade.closed_at_utc = now_str
+                trade.closed_ts = now_ts
+                changed = True
+            if lo <= trade.stop_loss and trade.status == "ACTIVE":
+                trade.sl_hit = True
+                trade.sl_hit_at_utc = now_str
+                trade.status = "CLOSED SL"
+                trade.closed_at_utc = now_str
+                trade.closed_ts = now_ts
+                changed = True
+        else:
+            if lo <= trade.tp1 and not trade.tp1_hit:
+                trade.tp1_hit = True
+                trade.tp1_hit_at_utc = now_str
+                changed = True
+            if lo <= trade.tp2 and not trade.tp2_hit:
+                trade.tp2_hit = True
+                trade.tp2_hit_at_utc = now_str
+                trade.status = "CLOSED TP2"
+                trade.closed_at_utc = now_str
+                trade.closed_ts = now_ts
+                changed = True
+            if hi >= trade.stop_loss and trade.status == "ACTIVE":
+                trade.sl_hit = True
+                trade.sl_hit_at_utc = now_str
+                trade.status = "CLOSED SL"
+                trade.closed_at_utc = now_str
+                trade.closed_ts = now_ts
+                changed = True
+    return changed
+
+
+def sync_journal_with_markets(
+    journal: Dict[str, object], snaps_map: Dict[str, MarketSnapshot]
+) -> int:
+    """Evaluates all open trades in the journal against latest market snapshots."""
+    updates = 0
+    for t_dict in journal.get("trades", []):
+        asset = t_dict.get("asset", "")
+        if asset not in snaps_map:
+            continue
+        trade = TradeRecord(**t_dict)
+        if evaluate_trade_against_market(trade, snaps_map[asset]):
+            t_dict.update(asdict(trade))
+            updates += 1
+    return updates
+
+
+def check_pair_signal_eligibility(
+    asset: str, journal: Dict[str, object], cooldown_minutes: int
+) -> Tuple[bool, str, Optional[dict]]:
+    """
+    Anti-spam per-pair lock:
+    1) Blocks duplicate signals if pair has ANY open trade (PENDING LIMIT or ACTIVE).
+    2) Enforces post-close cooldown after TP2 / SL / Expiry to prevent rapid re-spamming.
+    """
     trades = journal.get(p1_distance_price / sl_distance_points) if (tp1_distance_price and sl_distance_points > 0) else 0.0
     rr2 = (tp2_distance_price / sl_distance_points) if (tp2_distance_price and sl_distance_points > 0) else 0.0
 
