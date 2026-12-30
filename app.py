@@ -45,7 +45,6 @@ FORBIDDEN_KEYWORDS = (
     "STEP INDEX ", "JUMP ", "R_10 ", "R_25 ", "R_50 ", "R_75 ", "R_100 ", "DERIV ", "BINARY ",
 )
 
-
 @dataclass(frozen=True)
 class AssetSpec:
     symbol: str
@@ -63,7 +62,6 @@ class AssetSpec:
     max_sl_pts: float
     sniper_buffer_pts: float
     mt5_basis_note: str
-
 
 ASSET_SPECS: Dict[str, AssetSpec] = {
     "EUR/USD": AssetSpec(
@@ -93,7 +91,6 @@ ASSET_SPECS: Dict[str, AssetSpec] = {
     ),
 }
 
-
 def validate_regulated_market(symbol: str) -> Tuple[bool, str]:
     """Approves ONLY real, regulated markets; blocks all synthetic/OTC symbols."""
     cleaned = symbol.strip().upper()
@@ -106,7 +103,6 @@ def validate_regulated_market(symbol: str) -> Tuple[bool, str]:
         return False, f"BLOCKED: '{cleaned}' is not in the approved regulated whitelist ({', '.join(ASSET_SPECS)})."
     spec = ASSET_SPECS[cleaned]
     return True, f"APPROVED: {spec.symbol} ({spec.category} - {spec.venue})."
-
 
 # -----------------------------------------------------------------------------
 # 2. DATA MODELS: 3-TF SCORING, LIMIT TRADES & PERSISTENT TRADE TRACKER
@@ -157,7 +153,6 @@ class TimeframeBreakdown:
         if missing:
             return "Awaiting TF alignment: " + " | ".join(missing)
         return "ALL 3 TIMEFRAMES ALIGNED (>= 70)"
-
 
 @dataclass
 class MarketSnapshot:
@@ -224,7 +219,6 @@ class MarketSnapshot:
             return f"AT LIMIT ZONE (within {dist:g} {self.spec.point_label})"
         return f"LIMIT PENDING ({dist:g} {self.spec.point_label} from live price)"
 
-
 @dataclass
 class RiskCalculation:
     capital: float
@@ -243,7 +237,6 @@ class RiskCalculation:
     formula_expression: str
     is_valid: bool
     warning_note: str = ""
-
 
 def calculate_position_size(
     capital: float,
@@ -296,7 +289,6 @@ def calculate_position_size(
         expr, True, warn,
     )
 
-
 # -----------------------------------------------------------------------------
 # 3. PERSISTENT PER-PAIR TRADE TRACKER & ANTI-SPAM ENGINE
 # -----------------------------------------------------------------------------
@@ -338,10 +330,8 @@ class TradeRecord:
     def is_open(self) -> bool:
         return self.status in ("PENDING LIMIT", "ACTIVE")
 
-
 def _now_utc_str() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-
 
 def load_trade_journal() -> Dict[str, object]:
     """Loads persistent trade journal from local JSON file with safe fallback."""
@@ -359,7 +349,6 @@ def load_trade_journal() -> Dict[str, object]:
     st.session_state["trade_journal"] = default_state
     return default_state
 
-
 def save_trade_journal(journal: Dict[str, object]) -> None:
     """Persists trade journal to session_state and local JSON file."""
     st.session_state["trade_journal"] = journal
@@ -368,13 +357,13 @@ def save_trade_journal(journal: Dict[str, object]) -> None:
     except Exception:
         pass
 
-
 def create_trade_from_snapshot(snap: MarketSnapshot, capital: float, risk_dec: float) -> Optional[TradeRecord]:
     """Creates a tracked Limit Trade record from a verified 3-TF aligned snapshot."""
     r = calculate_position_size(
         capital, snap.sl_distance_points, snap.spec.default_point_value,
         risk_dec, snap.tp1_distance_price, snap.tp2_distance_price,
     )
+    
     # RECOVERABILITY GATE: Reject if position size is below minimum viable lot
     if r.safe_position_size <= 0.0:
         return None
@@ -383,7 +372,7 @@ def create_trade_from_snapshot(snap: MarketSnapshot, capital: float, risk_dec: f
     now_str = _now_utc_str()
     at_zone = snap.distance_to_limit_pts() <= snap.spec.sniper_buffer_pts * 1.25
 
-    return TradeRecord(
+    trade = TradeRecord(
         trade_id=f"{snap.asset.replace('/', '')}-{int(now_ts)}",
         asset=snap.asset,
         bias=snap.bias,
@@ -408,7 +397,7 @@ def create_trade_from_snapshot(snap: MarketSnapshot, capital: float, risk_dec: f
         filled_at_utc=now_str if at_zone else "",
         status="ACTIVE" if at_zone else "PENDING LIMIT",
     )
-
+    return trade
 
 def evaluate_trade_against_market(trade: TradeRecord, snap: MarketSnapshot) -> bool:
     """
@@ -426,7 +415,6 @@ def evaluate_trade_against_market(trade: TradeRecord, snap: MarketSnapshot) -> b
     lo = min(live, snap.candle_low) if snap.candle_low is not None else live
     is_buy = trade.bias == "BUY"
 
-    # Stage 1: Pending Limit Fill Check
     if trade.status == "PENDING LIMIT":
         if (now_ts - trade.created_ts) > PENDING_LIMIT_EXPIRY_SEC:
             trade.status = "EXPIRED"
@@ -456,7 +444,6 @@ def evaluate_trade_against_market(trade: TradeRecord, snap: MarketSnapshot) -> b
                 trade.status = "ACTIVE"
                 changed = True
 
-    # Stage 2: Active Trade TP1 / TP2 / SL Check
     if trade.status == "ACTIVE":
         if is_buy:
             if hi >= trade.tp1 and not trade.tp1_hit:
@@ -498,7 +485,6 @@ def evaluate_trade_against_market(trade: TradeRecord, snap: MarketSnapshot) -> b
                 changed = True
     return changed
 
-
 def sync_journal_with_markets(
     journal: Dict[str, object], snaps_map: Dict[str, MarketSnapshot]
 ) -> int:
@@ -513,7 +499,6 @@ def sync_journal_with_markets(
             t_dict.update(asdict(trade))
             updates += 1
     return updates
-
 
 def check_pair_signal_eligibility(
     asset: str, journal: Dict[str, object], cooldown_minutes: int
@@ -541,7 +526,6 @@ def check_pair_signal_eligibility(
                     rem = max(1, int(math.ceil(cooldown_minutes - elapsed_min)))
                     return False, f"COOLDOWN ({rem}m left - {t.get('status')})", t
     return True, "READY FOR 3-TF LIMIT SCAN", None
-
 
 def auto_register_new_limit_trades(
     journal: Dict[str, object],
@@ -582,13 +566,11 @@ def auto_register_new_limit_trades(
     save_trade_journal(journal)
     return newly_created
 
-
 # -----------------------------------------------------------------------------
 # 4. LIVE MARKET ENGINES: TWELVE DATA (PRIMARY) + YAHOO FINANCE (FALLBACK)
 # -----------------------------------------------------------------------------
 def _fmt(val: float, decimals: int) -> str:
     return f"{val:,.{decimals}f}"
-
 
 def _get_secret_api_key() -> str:
     try:
@@ -596,7 +578,6 @@ def _get_secret_api_key() -> str:
         return str(val).strip() if val else ""
     except Exception:
         return ""
-
 
 def _fetch_twelvedata_ohlcv(symbol: str, interval: str, outputsize: int, api_key: str) -> pd.DataFrame:
     url = (
@@ -617,7 +598,6 @@ def _fetch_twelvedata_ohlcv(symbol: str, interval: str, outputsize: int, api_key
         "close": [float(v["close"]) for v in vals],
     }).dropna()
     return df.set_index("ts").sort_index()
-
 
 def _fetch_yahoo_ohlcv(ticker: str, interval: str, rng: str) -> Tuple[pd.DataFrame, dict]:
     ranges_to_try = [rng] if rng != "1d" else ["1d", "2d", "5d"]
@@ -649,10 +629,8 @@ def _fetch_yahoo_ohlcv(ticker: str, interval: str, rng: str) -> Tuple[pd.DataFra
             last_err = exc
     raise RuntimeError(str(last_err) if last_err else f"No Yahoo bars for {ticker}")
 
-
 def _calc_ema(series: pd.Series, span: int) -> pd.Series:
     return series.ewm(span=span, adjust=False).mean()
-
 
 def _calc_rsi(close: pd.Series, period: int = 14) -> pd.Series:
     delta = close.diff()
@@ -663,7 +641,6 @@ def _calc_rsi(close: pd.Series, period: int = 14) -> pd.Series:
     rs = avg_gain / avg_loss.replace(0.0, 1e-12)
     return 100.0 - (100.0 / (1.0 + rs))
 
-
 def _calc_atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
     prev_close = df["close"].shift(1)
     tr = pd.concat([
@@ -672,7 +649,6 @@ def _calc_atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
         (df["low"] - prev_close).abs(),
     ], axis=1).max(axis=1)
     return tr.ewm(alpha=1 / period, adjust=False).mean()
-
 
 def _calc_adx(df: pd.DataFrame, period: int = 14) -> float:
     if len(df) < period + 5:
@@ -689,7 +665,6 @@ def _calc_adx(df: pd.DataFrame, period: int = 14) -> float:
     val = float(adx.iloc[-1])
     return val if math.isfinite(val) else 20.0
 
-
 def _compute_limit_trade_levels(
     spec: AssetSpec, bias: str, price: float, df_3m: pd.DataFrame, atr_15m: float
 ) -> Tuple[float, float, float, float, str]:
@@ -698,7 +673,7 @@ def _compute_limit_trade_levels(
     - BUY LIMIT is strictly <= live_price (at 3M FVG midpoint or 3M EMA20/OB pullback)
     - SELL LIMIT is strictly >= live_price (at 3M FVG midpoint or 3M EMA20/OB pullback)
     - Stop Loss capped at 1.5x ATR(15M) to prevent unrecoverable gambling-like losses
-    - Targets: TP1 = 2.0R, TP2 = 3.5R (tightened for recoverability)
+    - Targets: TP1 = 2.0R, TP2 = 3.5R
     """
     is_buy = bias == "BUY"
     ema20_3m = float(_calc_ema(df_3m["close"], 20).iloc[-1])
@@ -741,9 +716,11 @@ def _compute_limit_trade_levels(
 
     # --- TIGHTENED SL WITH ATR CEILING ---
     struct_sl_dist = (limit_entry - swing_low) if is_buy else (swing_high - limit_entry)
-    atr_sl_cap = atr_15m * 1.5
+    atr_sl_cap = atr_15m * 1.5  # HARD CAP: Never exceed 1.5x 15M ATR
     min_sl = spec.min_sl_pts * spec.point_size
     max_sl = (spec.max_sl_pts * 0.85) * spec.point_size
+    
+    # Take the SMALLER of structural distance or ATR cap
     sl_dist = max(min_sl, min(max_sl, min(struct_sl_dist, atr_sl_cap) + spec.spread_pts * spec.point_size))
 
     if is_buy:
@@ -757,7 +734,6 @@ def _compute_limit_trade_levels(
 
     return limit_entry, sl, tp1, tp2, zone_desc
 
-
 def _score_live_asset(
     asset: str, df_1h: pd.DataFrame, df_15m: pd.DataFrame, df_3m: pd.DataFrame,
     meta: dict, feed_source: str
@@ -765,7 +741,6 @@ def _score_live_asset(
     spec = ASSET_SPECS[asset]
     price = float(meta.get("regularMarketPrice") or df_3m["close"].iloc[-1])
 
-    # --- 1H MACRO TREND (MAX 50 PTS) ---
     ema20_s = _calc_ema(df_1h["close"], 20)
     ema20 = float(ema20_s.iloc[-1])
     ema50 = float(_calc_ema(df_1h["close"], 50).iloc[-1])
@@ -801,7 +776,6 @@ def _score_live_asset(
         f"({_fmt(ema50, spec.decimals)}) and ADX at {adx_1h}"
     )
 
-    # --- 15M MOMENTUM & SETUP ZONE (MAX 30 PTS) ---
     rsi_15m = round(float(_calc_rsi(df_15m["close"], 14).iloc[-1]), 1)
     ema20_15m = float(_calc_ema(df_15m["close"], 20).iloc[-1])
     atr_15m = float(_calc_atr(df_15m, 14).iloc[-1])
@@ -826,7 +800,6 @@ def _score_live_asset(
         f"with 15-minute RSI at {rsi_15m}"
     )
 
-    # --- 3M PRECISE ENTRY TRIGGER (MAX 20 PTS) ---
     c1, c2, c3 = df_3m.iloc[-1], df_3m.iloc[-2], df_3m.iloc[-3]
     b1 = abs(float(c1["close"] - c1["open"]))
     r1 = max(float(c1["high"] - c1["low"]), 1e-9)
@@ -841,27 +814,17 @@ def _score_live_asset(
     micro_break_sell = float(c1["close"]) < min(float(c2["low"]), float(c3["low"]))
 
     if is_buy:
-        if engulf_buy:
-            trig_pts, trig_lbl = 12, "Bullish Engulfing Candle"
-        elif pin_buy:
-            trig_pts, trig_lbl = 10, "Bullish Pin Bar Rejection"
-        elif micro_break_buy:
-            trig_pts, trig_lbl = 9, "3M Micro-Structure Breakout"
-        elif c1["close"] > c1["open"]:
-            trig_pts, trig_lbl = 6, "3M Bullish Momentum Candle"
-        else:
-            trig_pts, trig_lbl = 2, "No Decisive 3M Entry Trigger Yet"
+        if engulf_buy: trig_pts, trig_lbl = 12, "Bullish Engulfing Candle"
+        elif pin_buy: trig_pts, trig_lbl = 10, "Bullish Pin Bar Rejection"
+        elif micro_break_buy: trig_pts, trig_lbl = 9, "3M Micro-Structure Breakout"
+        elif c1["close"] > c1["open"]: trig_pts, trig_lbl = 6, "3M Bullish Momentum Candle"
+        else: trig_pts, trig_lbl = 2, "No Decisive 3M Entry Trigger Yet"
     else:
-        if engulf_sell:
-            trig_pts, trig_lbl = 12, "Bearish Engulfing Candle"
-        elif pin_sell:
-            trig_pts, trig_lbl = 10, "Bearish Pin Bar Rejection"
-        elif micro_break_sell:
-            trig_pts, trig_lbl = 9, "3M Micro-Structure Breakdown"
-        elif c1["close"] < c1["open"]:
-            trig_pts, trig_lbl = 6, "3M Bearish Momentum Candle"
-        else:
-            trig_pts, trig_lbl = 2, "No Decisive 3M Entry Trigger Yet"
+        if engulf_sell: trig_pts, trig_lbl = 12, "Bearish Engulfing Candle"
+        elif pin_sell: trig_pts, trig_lbl = 10, "Bearish Pin Bar Rejection"
+        elif micro_break_sell: trig_pts, trig_lbl = 9, "3M Micro-Structure Breakdown"
+        elif c1["close"] < c1["open"]: trig_pts, trig_lbl = 6, "3M Bearish Momentum Candle"
+        else: trig_pts, trig_lbl = 2, "No Decisive 3M Entry Trigger Yet"
 
     mkt_state = str(meta.get("marketState", "REGULAR")).upper()
     liq_pts = 8 if mkt_state == "REGULAR" else (5 if asset != "DE30" else 3)
@@ -872,12 +835,8 @@ def _score_live_asset(
     limit_entry, sl, tp1, tp2, zone_desc = _compute_limit_trade_levels(spec, bias, price, df_3m, atr_15m)
 
     breakdown = TimeframeBreakdown(
-        score_1h=score_1h,
-        score_15m=score_15m,
-        score_3m=score_3m,
-        detail_1h=detail_1h,
-        detail_15m=detail_15m,
-        detail_3m=detail_3m,
+        score_1h=score_1h, score_15m=score_15m, score_3m=score_3m,
+        detail_1h=detail_1h, detail_15m=detail_15m, detail_3m=detail_3m,
         limit_zone_desc=zone_desc,
         subscores_1h=[
             ("1H EMA 20 / 50 / 200 Alignment", ema_pts, 20),
@@ -905,7 +864,6 @@ def _score_live_asset(
         atr_15m=atr_15m,
     )
 
-
 @st.cache_data(ttl=60, show_spinner=False)
 def fetch_all_regulated_markets(api_key: str) -> Tuple[List[MarketSnapshot], List[str], str]:
     snapshots: List[MarketSnapshot] = []
@@ -918,9 +876,7 @@ def fetch_all_regulated_markets(api_key: str) -> Tuple[List[MarketSnapshot], Lis
                 df_1h = _fetch_twelvedata_ohlcv(spec.twelve_symbol, "1h", 220, api_key)
                 df_15m = _fetch_twelvedata_ohlcv(spec.twelve_symbol, "15min", 96, api_key)
                 df_1m = _fetch_twelvedata_ohlcv(spec.twelve_symbol, "1min", 180, api_key)
-                df_3m = df_1m.resample("3min").agg(
-                    {"open": "first", "high": "max", "low": "min", "close": "last"}
-                ).dropna()
+                df_3m = df_1m.resample("3min").agg({"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
                 if len(df_1h) >= 25 and len(df_15m) >= 20 and len(df_3m) >= 5:
                     snapshots.append(_score_live_asset(asset, df_1h, df_15m, df_3m, {}, "TWELVE DATA LIVE"))
                     td_count += 1
@@ -934,9 +890,7 @@ def fetch_all_regulated_markets(api_key: str) -> Tuple[List[MarketSnapshot], Lis
                 df_1h, meta = _fetch_yahoo_ohlcv(spec.yahoo_ticker, "1h", "1mo")
                 df_15m, _ = _fetch_yahoo_ohlcv(spec.yahoo_ticker, "15m", "5d")
                 df_5m, _ = _fetch_yahoo_ohlcv(spec.yahoo_ticker, "5m", "2d")
-                df_3m = df_5m.resample("3min").agg(
-                    {"open": "first", "high": "max", "low": "min", "close": "last"}
-                ).dropna()
+                df_3m = df_5m.resample("3min").agg({"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
                 if len(df_1h) < 25 or len(df_15m) < 20 or len(df_3m) < 5:
                     raise ValueError("Insufficient Yahoo candle history.")
                 snapshots.append(_score_live_asset(asset, df_1h, df_15m, df_3m, meta, "YAHOO LIVE"))
@@ -952,27 +906,21 @@ def fetch_all_regulated_markets(api_key: str) -> Tuple[List[MarketSnapshot], Lis
         summary = "OFFLINE DEMO FALLBACK"
     return snapshots, notes, summary
 
-
 # -----------------------------------------------------------------------------
 # 5. DEMO MOCK DATA ENGINE
 # -----------------------------------------------------------------------------
 def _jitter(base: float, step: float, tick: int, phase: int) -> float:
     return base if tick == 0 else base + math.sin((tick + phase) * 1.15) * step
 
-
 def get_mock_market_data(scan_tick: int = 0) -> List[MarketSnapshot]:
-    """
-    Simulated regulated setups with tightened ATR-capped limit levels.
-    Stepping scan_tick walks through the full Limit Lifecycle.
-    """
     now = _now_utc_str()
     step = scan_tick % 4
     xau_path = [(3612.65, 3614.20, 3611.10), (3609.20, 3611.80, 3608.90), (3626.40, 3626.80, 3621.10), (3644.80, 3645.20, 3638.00)]
     eur_path = [(1.06690, 1.06715, 1.06665), (1.06615, 1.06640, 1.06605), (1.06945, 1.06960, 1.06880), (1.07310, 1.07330, 1.07190)]
-    de_path = [(26454.0, 26458.0, 26450.0), (26466.8, 26468.0, 26463.0), (26493.0, 26494.5, 26486.0), (26488.0, 26492.0, 26482.0)]
+    de_path  = [(26454.0, 26458.0, 26450.0), (26466.8, 26468.0, 26463.0), (26493.0, 26494.5, 26486.0), (26488.0, 26492.0, 26482.0)]
     xau_live, xau_hi, xau_lo = xau_path[step]
     eur_live, eur_hi, eur_lo = eur_path[step]
-    de_live, de_hi, de_lo = de_path[step]
+    de_live,  de_hi,  de_lo  = de_path[step]
     oil_live = round(80.75 - scan_tick * 0.25, 2)
     gbp_live = round(1.27720 + _jitter(0.0, 0.0004, scan_tick, 5), 5)
 
@@ -1054,7 +1002,6 @@ def get_mock_market_data(scan_tick: int = 0) -> List[MarketSnapshot]:
         ),
     ]
 
-
 # -----------------------------------------------------------------------------
 # 6. CONVERSATIONAL AUDIO-STYLE RATIONALE GENERATOR
 # -----------------------------------------------------------------------------
@@ -1086,13 +1033,11 @@ def build_audio_rationale(snapshot: MarketSnapshot, risk: RiskCalculation) -> st
         f"No limit order is placed until all three timeframes align at 70 points or higher."
     )
 
-
 # -----------------------------------------------------------------------------
 # 7. MOBILE-FIRST RED TERMINAL STYLING (STRICTLY ZERO GREEN ANYWHERE)
 # -----------------------------------------------------------------------------
 def _stretch_kwargs(func) -> dict:
     return {"width": "stretch"} if "width" in inspect.signature(func).parameters else {"use_container_width": True}
-
 
 def inject_red_terminal_css() -> None:
     st.markdown("""<style>
@@ -1217,7 +1162,7 @@ div[data-baseweb="textarea"] textarea { color: #F1F5F9 !important; font-size: 0.
 .alert-red { background: rgba(220,38,38,0.11); border: 1px solid rgba(239,68,68,0.48); border-left: 4px solid #EF4444; border-radius: 10px; padding: 0.74rem 0.9rem; color: #FEE2E2; font-size: 0.84rem; line-height: 1.45; margin: 0.6rem 0; }
 .alert-neutral { background: #141820; border: 1px solid #2A303D; border-left: 4px solid #991B1B; border-radius: 10px; padding: 0.74rem 0.9rem; color: #CBD5E1; font-size: 0.83rem; line-height: 1.45; margin: 0.6rem 0; }
 .table-wrap { width: 100%; overflow-x: auto; border: 1px solid #262C37; border-radius: 12px; background: #13161C; margin-top: 0.45rem; }
-.market-table { width: 100%; border-collapse: collapse; font-size: 0.8rem; min-width: 620px; }
+.market-table { width: 100%; border-collapse: collapse; font-size: 0.8rem; min-width: 560px; }
 .market-table th { background: #191D26; color: #FCA5A5; text-align: left; padding: 0.64rem 0.68rem; font-size: 0.69rem; text-transform: uppercase; letter-spacing: 0.06em; border-bottom: 1px solid rgba(220,38,38,0.4); }
 .market-table td { padding: 0.62rem 0.68rem; border-bottom: 1px solid #222732; color: #E2E8F0; }
 .market-table tr:last-child td { border-bottom: none; }
@@ -1225,7 +1170,6 @@ div[data-baseweb="textarea"] textarea { color: #F1F5F9 !important; font-size: 0.
 .st-locked { color: #FECACA; background: #3B1216; border: 1px solid #EF4444; padding: 0.17rem 0.48rem; border-radius: 6px; font-weight: 800; font-size: 0.7rem; }
 .st-wait { color: #CBD5E1; background: #242934; border: 1px solid #3B4252; padding: 0.17rem 0.48rem; border-radius: 6px; font-weight: 700; font-size: 0.7rem; }
 </style>""", unsafe_allow_html=True)
-
 
 # -----------------------------------------------------------------------------
 # 8. UI RENDERING HELPERS
@@ -1293,7 +1237,6 @@ def render_signal_card(
         unsafe_allow_html=True,
     )
 
-
 def render_trade_record_card(t_dict: dict, idx: int) -> None:
     """Renders a tracked trade card with visual ticks for Limit Fill, TP1, TP2, and SL."""
     spec = ASSET_SPECS[t_dict["asset"]]
@@ -1347,7 +1290,6 @@ def render_trade_record_card(t_dict: dict, idx: int) -> None:
         unsafe_allow_html=True,
     )
 
-
 def render_audio_player(script_text: str) -> None:
     safe_json = json.dumps(script_text)
     player_html = f"""
@@ -1374,7 +1316,6 @@ def render_audio_player(script_text: str) -> None:
         st.iframe(player_html, height=54)
     else:
         components.html(player_html, height=50)
-
 
 def build_scanner_dataframe(
     snapshots: List[MarketSnapshot],
@@ -1410,7 +1351,6 @@ def build_scanner_dataframe(
         })
     return pd.DataFrame(rows)
 
-
 def render_market_table_html(df: pd.DataFrame) -> str:
     ths = " ".join(f"<th>{html.escape(c)}</th>" for c in df.columns)
     trs = []
@@ -1431,7 +1371,6 @@ def render_market_table_html(df: pd.DataFrame) -> str:
                 tds.append(f"<td>{html.escape(val)}</td>")
         trs.append("<tr>" + "".join(tds) + "</tr>")
     return f'<div class="table-wrap"><table class="market-table"><thead><tr>{ths}</tr></thead><tbody>{"".join(trs)}</tbody></table></div>'
-
 
 # -----------------------------------------------------------------------------
 # 9. SESSION STATE & MAIN STREAMLIT APP
@@ -1459,7 +1398,6 @@ def init_session_state(initial_snap: MarketSnapshot) -> None:
         if k not in st.session_state:
             st.session_state[k] = v
 
-
 def apply_pending_calculator_sync(snaps_map: Dict[str, MarketSnapshot]) -> None:
     target = st.session_state.get("pending_calc_sync")
     if target and target in snaps_map:
@@ -1484,7 +1422,6 @@ def apply_pending_calculator_sync(snaps_map: Dict[str, MarketSnapshot]) -> None:
             st.session_state["calc_tp2"] = float(snap.tp2)
             st.session_state["calc_point_value"] = float(snap.spec.default_point_value)
             st.session_state["calc_sync_version"] += 1
-
 
 def main() -> None:
     st.set_page_config(
@@ -1518,25 +1455,22 @@ def main() -> None:
     risk_dec = min(float(st.session_state["risk_pct"]) / 100.0, MAX_RISK_PCT)
     newly_logged = auto_register_new_limit_trades(journal, active_dataset, capital, risk_dec, cooldown_min)
 
-    # 1) Mandatory Top Disclaimer Banner
     st.markdown(
         f'<div class="disclaimer-banner"><span class="disclaimer-icon">NOTICE</span>'
         f'<span class="disclaimer-text">{html.escape(DISCLAIMER_TEXT)}</span></div>',
         unsafe_allow_html=True,
     )
 
-    # 2) Hero Header
     mode_eyebrow = feed_banner if st.session_state["data_mode"] == "Live Regulated Feed" else "DEMO MOCK MODE (OFFLINE SIMULATION)"
     st.markdown(
         f'<div class="hero-header">'
         f'<div class="hero-eyebrow">* {html.escape(mode_eyebrow)}</div>'
         f'<h1 class="hero-title">Trading Signal Dashboard</h1>'
-        f'<div class="hero-sub">3-Timeframe Limit Trades Only (1H:50 | 15M:30 | 3M:20) | Gate >= 70 | Per-Pair Anti-Spam Tracker | <= 2% Risk | ATR-Capped SL</div>'
+        f'<div class="hero-sub">3-Timeframe Limit Trades Only (1H:50 | 15M:30 | 3M:20) | Gate >= 70 | Per-Pair Anti-Spam Tracker | <= 2% Risk</div>'
         f'</div>',
         unsafe_allow_html=True,
     )
 
-    # 3) Quick Mobile Action Bar
     c_step, c_scan = st.columns([1, 1])
     with c_step:
         btn_txt = "Step Mock Price (Test TP/SL)" if st.session_state["data_mode"] == "Demo Mock Mode" else "Monitor & Scan Limits"
@@ -1561,7 +1495,6 @@ def main() -> None:
         unsafe_allow_html=True,
     )
 
-    # 4) Capital, Anti-Spam Cooldown & Free Twelve Data API Settings
     api_badge = "TWELVE DATA CONNECTED (SPOT XAU/USD + FX)" if active_api_key else "ADD FREE TWELVE DATA API KEY FOR SPOT XAU/USD"
     with st.expander(f"Capital, <= 2% Risk, Anti-Spam & API ({api_badge})", expanded=False):
         k1, k2 = st.columns(2)
@@ -1612,7 +1545,6 @@ def main() -> None:
             for n in live_notes:
                 st.write(f"- {n}")
 
-    # 5) Compute Filtered Sets & Journal Metrics
     cat = st.session_state["category_filter"]
     filtered = [s for s in active_dataset if cat == "All Regulated" or s.spec.category == cat]
     qualified_snaps = sorted([s for s in filtered if s.scoring.all_3_tfs_aligned], key=lambda x: x.scoring.total_score, reverse=True)
@@ -1630,7 +1562,6 @@ def main() -> None:
     top_asset = qualified_snaps[0].asset if qualified_snaps else "None"
     top_sub = f"{qualified_snaps[0].order_type} | {qualified_snaps[0].scoring.total_score}/100" if qualified_snaps else "Waiting for 3-TF >= 70"
 
-    # 6) Mobile KPI Summary Tiles
     st.markdown(
         f'<div class="kpi-grid">'
         f'<div class="kpi-tile"><div class="kpi-label">3-TF Limit Setups</div><div class="kpi-value">{len(qualified_snaps)} / {len(filtered)}</div><div class="kpi-sub">Open Tracked: {len(open_trades)} / 3</div></div>'
@@ -1645,9 +1576,6 @@ def main() -> None:
         ["Limit Signals", "Trade Tracker", "Calculator", "Matrix"]
     )
 
-    # =========================================================================
-    # TAB 1: 3-TF ALIGNED LIMIT SIGNALS (ANTI-SPAM PROTECTED) + AUDIO RATIONALE
-    # =========================================================================
     with tab_sig:
         st.caption(
             f"Last Scan: {active_dataset[0].timestamp_utc} | Limit trades ONLY | "
@@ -1679,7 +1607,6 @@ def main() -> None:
                     st.session_state["pending_calc_sync"] = snap.asset
                     st.rerun()
 
-        # Selected Signal Audio-Style Rationale
         sel_snap = snaps_map.get(st.session_state["selected_asset"], qualified_snaps[0] if qualified_snaps else active_dataset[0])
         sel_risk = calculate_position_size(capital, sel_snap.sl_distance_points, sel_snap.spec.default_point_value, risk_dec, sel_snap.tp1_distance_price, sel_snap.tp2_distance_price)
         rationale = build_audio_rationale(sel_snap, sel_risk)
@@ -1717,9 +1644,6 @@ def main() -> None:
                     unsafe_allow_html=True,
                 )
 
-    # =========================================================================
-    # TAB 2: PER-PAIR TRADE TRACKER & ANTI-SPAM JOURNAL (TP1 / TP2 / SL)
-    # =========================================================================
     with tab_trk:
         st.subheader("Per-Pair Trade Monitor & Anti-Spam Journal")
         st.caption(
@@ -1757,7 +1681,6 @@ def main() -> None:
                     if t_dict.get("status") not in ("PENDING LIMIT", "ACTIVE"):
                         render_trade_record_card(t_dict, len(trades_list) - i)
 
-        # Manual Trade Management & Demo Testing Controls
         col_m1, col_m2 = st.columns(2)
         with col_m1:
             if open_trades:
@@ -1782,9 +1705,6 @@ def main() -> None:
                 unsafe_allow_html=True,
             )
 
-    # =========================================================================
-    # TAB 3: DYNAMIC POSITION SIZE CALCULATOR (<= 2% RISK)
-    # =========================================================================
     with tab_calc:
         st.subheader("Dynamic Position Size Calculator")
         st.markdown(
@@ -1848,9 +1768,6 @@ def main() -> None:
             if res.warning_note:
                 st.markdown(f'<div class="alert-red">{html.escape(res.warning_note)}</div>', unsafe_allow_html=True)
 
-    # =========================================================================
-    # TAB 4: 3-TF MARKET MATRIX & REGULATED COMPLIANCE GUARDRAIL
-    # =========================================================================
     with tab_mat:
         st.subheader("3-Timeframe Regulated Scanner Matrix")
         matrix_df = build_scanner_dataframe(active_dataset, capital, risk_dec, journal, cooldown_min)
@@ -1869,7 +1786,6 @@ def main() -> None:
             st.markdown(f'<div class="formula-card"><div class="formula-title">Compliance Check Passed</div><div class="formula-code">{html.escape(verdict)}</div></div>', unsafe_allow_html=True)
         else:
             st.markdown(f'<div class="alert-red"><strong>Compliance Rejection:</strong> {html.escape(verdict)}</div>', unsafe_allow_html=True)
-
 
 if __name__ == "__main__":
     main()
