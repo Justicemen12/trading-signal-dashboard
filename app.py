@@ -1,8 +1,8 @@
 # -*- coding: ascii -*-
 """
-Regulated Market Trading Signal Dashboard - Stable Cloud Version
+Regulated Market Trading Signal Dashboard - Limit-Only 3-TF Engine + News Brain
 Markets: EUR/USD, GBP/USD, XAUUSD, USOIL, DE30
-Features: Adaptive Brain + News Blackout + ATR-Capped SL + Timestamps
+Feeds  : Twelve Data (Price + News) + Yahoo Finance (Fallback)
 """
 from __future__ import annotations
 import html
@@ -21,7 +21,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 # ---------------------------------------------------------------------------
-# 1. CONSTANTS
+# 1. CONSTANTS & CONFIG
 # ---------------------------------------------------------------------------
 MAX_RISK_PCT = 0.02
 MIN_SIGNAL_SCORE = 70
@@ -35,15 +35,11 @@ MEMORY_FILE = Path(__file__).with_name("adaptive_memory.json")
 
 FORBIDDEN_KEYWORDS = (
     "OTC ", "SYNTHETIC ", "VOLATILITY ", "BOOM ", "CRASH ",
-    "STEP INDEX ", "JUMP ", "R_10 ", "R_25 ", "R_50 ", "R_75 ",
-    "R_100 ", "DERIV ", "BINARY ",
+    "STEP INDEX ", "JUMP ", "R_10 ", "R_25 ", "R_50 ", "R_75 ", "R_100 ", "DERIV ", "BINARY ",
 )
 
 SESSION_WINDOWS = {
-    "ASIAN": (0, 8),
-    "LONDON": (7, 16),
-    "NY": (12, 21),
-    "LDN_NY_OVERLAP": (12, 16),
+    "ASIAN": (0, 8), "LONDON": (7, 16), "NY": (12, 21), "LDN_NY_OVERLAP": (12, 16),
 }
 
 @dataclass(frozen=True)
@@ -67,11 +63,10 @@ def validate_regulated_market(symbol: str) -> Tuple[bool, str]:
     for bad in FORBIDDEN_KEYWORDS:
         if bad in cleaned: return False, "BLOCKED: restricted category."
     if cleaned not in ASSET_SPECS: return False, "BLOCKED: not in whitelist."
-    spec = ASSET_SPECS[cleaned]
-    return True, "APPROVED: " + spec.symbol
+    return True, "APPROVED: " + ASSET_SPECS[cleaned].symbol
 
 # ---------------------------------------------------------------------------
-# 2. ADAPTIVE BRAIN
+# 2. ADAPTIVE BRAIN & NEWS ENGINE
 # ---------------------------------------------------------------------------
 _NEWS_CACHE = {"ts": 0.0, "result": (False, "News check not run yet")}
 
@@ -95,26 +90,36 @@ def get_current_session() -> str:
     return "OFF_SESSION"
 
 def check_news_blackout(api_key: str) -> Tuple[bool, str]:
+    """Fetches Economic Calendar from Twelve Data to detect high impact news."""
     now_ts = time.time()
     if now_ts - _NEWS_CACHE["ts"] < 300: return _NEWS_CACHE["result"]
     if not api_key:
         res = (False, "News check off - no API key"); _NEWS_CACHE.update({"ts": now_ts, "result": res}); return res
     try:
-        url = "https://api.twelvedata.com/economic_calendar?apikey=" + urllib.parse.quote(api_key) + "&country=US,EU,GB,JP&importance=high&limit=12"
+        # Twelve Data Economic Calendar Endpoint
+        url = (
+            "https://api.twelvedata.com/economic_calendar"
+            "?apikey=" + urllib.parse.quote(api_key)
+            + "&country=US,EU,GB,JP&importance=high&limit=12"
+        )
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=8) as resp:
             data = json.loads(resp.read().decode("utf-8"))
+        
+        events = data.get("events", [])
         now = datetime.now(timezone.utc)
-        for ev in data.get("events", []):
-            try: evt_time = datetime.strptime(ev.get("date", ""), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        for ev in events:
+            try:
+                evt_time = datetime.strptime(ev.get("date", ""), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
             except: continue
             delta_min = (evt_time - now).total_seconds() / 60.0
             if -NEWS_WINDOW_MIN <= delta_min <= NEWS_WINDOW_MIN:
                 title = ev.get("title", "High Impact News")
                 msg = "NEWS BLACKOUT: " + title + (" in " if delta_min >= 0 else " was ") + str(int(abs(delta_min))) + " min"
                 res = (True, msg); _NEWS_CACHE.update({"ts": now_ts, "result": res}); return res
-        res = (False, "News feed clear")
-    except: res = (False, "News check failed")
+        res = (False, "News feed clear - no high impact events within 60 min")
+    except Exception as e:
+        res = (False, "News check failed: " + str(e))
     _NEWS_CACHE.update({"ts": now_ts, "result": res}); return res
 
 def brain_on_loss(asset: str, snap):
@@ -133,7 +138,7 @@ def brain_on_win(asset: str):
     save_brain_memory(mem)
 
 # ---------------------------------------------------------------------------
-# 3. DATA MODELS & MATH
+# 3. DATA MODELS
 # ---------------------------------------------------------------------------
 @dataclass
 class TimeframeBreakdown:
@@ -185,7 +190,6 @@ def calculate_position_size(capital, sl_pts, pt_val, risk_pct=0.02, tp1_dist=Non
     if safe_cap <= 0 or sl_pts <= 0 or pt_val <= 0: return RiskCalculation(safe_cap, capped_risk, max_risk, sl_pts, pt_val, 0, 0, 0, 0, 0, 0, 0, 0, "Invalid inputs", False)
     exact = max_risk / denom; safe_size = math.floor(exact * 100) / 100
     act_usd = safe_size * denom; act_pct = act_usd / safe_cap if safe_cap > 0 else 0
-    rr1 = (tp1_dist / (sl_pts * ASSET_SPECS[list(ASSET_SPECS.keys())[0]].point_size)) if tp1_dist else 0 # Simplified
     expr = "Size = ($" + format(safe_cap, ",.2f") + " * 0.02) / (" + format(sl_pts, ".2f") + " * $" + format(pt_val, ",.2f") + ")"
     return RiskCalculation(safe_cap, capped_risk, max_risk, sl_pts, pt_val, exact, safe_size, act_usd, act_pct, 2.0, 3.5, safe_size*sl_pts*2*pt_val, safe_size*sl_pts*3.5*pt_val, expr, True, "Lot < 0.01" if safe_size == 0 else "")
 
@@ -272,7 +276,7 @@ def auto_register(journal, dataset, cap, risk, cd):
     save_trade_journal(journal); return new
 
 # ---------------------------------------------------------------------------
-# 4. FETCHERS (STABLE)
+# 4. FETCHERS
 # ---------------------------------------------------------------------------
 def _fmt(v, d): return format(v, ",." + str(d) + "f")
 def _get_key():
@@ -461,6 +465,7 @@ def main():
     if "cd" not in st.session_state: st.session_state["cd"] = 15
     if "sel" not in st.session_state: st.session_state["sel"] = dataset[0].asset if dataset else "EUR/USD"
 
+    # NEWS CHECK
     news_bl, news_msg = check_news_blackout(key)
     if news_bl: new_trades = []; sync_and_learn(journal, snaps_map); save_trade_journal(journal)
     else: new_trades = auto_register(journal, dataset, st.session_state["cap"], st.session_state["risk"]/100, st.session_state["cd"])
@@ -497,7 +502,7 @@ def main():
     trades = journal.get("trades", [])
     open_t = [t for t in trades if t.get("status") in ("PENDING LIMIT", "ACTIVE")]
     
-    st.markdown('<div class="kpi-grid"><div class="kpi-tile"><div class="kpi-label">Setups</div><div class="kpi-value">'+str(len(qualified))+'/'+str(len(filtered))+'</div><div class="kpi-sub">Open: '+str(len(open_t))+'</div></div><div class="kpi-tile"><div class="kpi-label">Results</div><div class="kpi-value">TP1:'+str(sum(1 for t in trades if t.get("tp1_hit")))+' TP2:'+str(sum(1 for t in trades if t.get("tp2_hit")))+'</div><div class="kpi-sub">SL: '+str(sum(1 for t in trades if t.get("sl_hit")))+'</div></div><div class="kpi-tile"><div class="kpi-label">Risk</div><div class="kpi-value">'+format(st.session_state["risk"], ".2f")+'%</div><div class="kpi-sub">Max $'+format(st.session_state["cap"]*st.session_state["risk"]/100, ",.2f")+'</div></div><div class="kpi-tile"><div class="kpi-label">Brain</div><div class="kpi-value">'+("BLOCKED" if news_bl else "ACTIVE")+'</div><div class="kpi-sub">Adaptive Gates</div></div></div>', unsafe_allow_html=True)
+    st.markdown('<div class="kpi-grid"><div class="kpi-tile"><div class="kpi-label">Setups</div><div class="kpi-value">'+str(len(qualified))+'/'+str(len(filtered))+'</div><div class="kpi-sub">Open: '+str(len(open_t))+'</div></div><div class="kpi-tile"><div class="kpi-label">Results</div><div class="kpi-value">TP1:'+str(sum(1 for t in trades if t.get("tp1_hit")))+' TP2:'+str(sum(1 for t in trades if t.get("tp2_hit")))+'</div><div class="kpi-sub">SL: '+str(sum(1 for t in trades if t.get("sl_hit")))+'</div></div><div class="kpi-tile"><div class="kpi-label">Risk</div><div class="kpi-value">'+format(st.session_state["risk"], ".2f")+'%</div><div class="kpi-sub">Max $'+format(st.session_state["cap"]*st.session_state["risk"]/100, ",.2f")+'</div></div><div class="kpi-tile"><div class="kpi-label">News</div><div class="kpi-value">'+("BLOCKED" if news_bl else "CLEAR")+'</div><div class="kpi-sub">Adaptive Brain Active</div></div></div>', unsafe_allow_html=True)
 
     t1, t2, t3, t4 = st.tabs(["Signals", "Tracker", "Brain", "Matrix"])
     with t1:
