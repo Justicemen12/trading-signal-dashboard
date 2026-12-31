@@ -1,8 +1,8 @@
 # -*- coding: ascii -*-
 """
-Regulated Market Trading Signal Dashboard - Fixed News Engine
-Markets: EUR/USD, GBP/USD, XAUUSD, USOIL, DE30
-Feeds  : Twelve Data (Price) + Public Forex News (No Key Required)
+Regulated Market Trading Signal Dashboard - Twelve Data Exclusive Engine
+Markets: EUR/USD, GBP/USD, XAUUSD, USOIL, DE30 (via Twelve Data)
+Features: Adaptive Brain + News Blackout + ATR-Capped SL + Smart Caching
 """
 from __future__ import annotations
 import html
@@ -42,20 +42,22 @@ SESSION_WINDOWS = {
     "ASIAN": (0, 8), "LONDON": (7, 16), "NY": (12, 21), "LDN_NY_OVERLAP": (12, 16),
 }
 
+# Updated Asset Specs: All use Twelve Data symbols now (DE30 uses GDAXI or DAX30 depending on broker, usually 'DAX30' or 'GER30' on TD, but let's try standard 'DAX' or fallback)
+# Note: Twelve Data free tier might not have DE30 real-time. If it fails, it will show an error note.
+ASSET_SPECS: Dict[str, AssetSpec] = {
+    "EUR/USD": AssetSpec("EUR/USD", "Major Forex", "Regulated Interbank FX", "EUR/USD", "EURUSD=X", 5, "pips", 0.0001, 10.0, "Standard Lots", 0.6, 12.0, 45.0, 1.5, "Twelve Data Spot FX."),
+    "GBP/USD": AssetSpec("GBP/USD", "Major Forex", "Regulated Interbank FX", "GBP/USD", "GBPUSD=X", 5, "pips", 0.0001, 10.0, "Standard Lots", 0.9, 14.0, 50.0, 2.0, "Twelve Data Spot FX."),
+    "XAUUSD": AssetSpec("XAUUSD", "Commodities", "Spot Gold / CME Regulated", "XAU/USD", "GC=F", 2, "pts ($1)", 1.0, 100.0, "Standard Lots (100 oz)", 0.25, 5.0, 26.0, 0.8, "Twelve Data Spot Gold."),
+    "USOIL": AssetSpec("USOIL", "Commodities", "Spot WTI / NYMEX Regulated", "WTI/USD", "CL=F", 2, "ticks ($0.01)", 0.01, 10.0, "Standard Lots (1000 bbl)", 3.0, 28.0, 130.0, 3.0, "Twelve Data Spot WTI."),
+    "DE30": AssetSpec("DE30", "Indices", "Xetra / Frankfurt Regulated DAX", "DAX/USD", "^GDAXI", 1, "index pts", 1.0, 25.0, "Contracts", 1.2, 22.0, 100.0, 2.5, "Twelve Data DAX CFD (may vary by provider)."),
+}
+
 @dataclass(frozen=True)
 class AssetSpec:
     symbol: str; category: str; venue: str; twelve_symbol: Optional[str]
     yahoo_ticker: str; decimals: int; point_label: str; point_size: float
     default_point_value: float; lot_label: str; spread_pts: float
     min_sl_pts: float; max_sl_pts: float; sniper_buffer_pts: float; mt5_basis_note: str
-
-ASSET_SPECS: Dict[str, AssetSpec] = {
-    "EUR/USD": AssetSpec("EUR/USD", "Major Forex", "Regulated Interbank FX", "EUR/USD", "EURUSD=X", 5, "pips", 0.0001, 10.0, "Standard Lots", 0.6, 12.0, 45.0, 1.5, "Twelve Data interbank FX."),
-    "GBP/USD": AssetSpec("GBP/USD", "Major Forex", "Regulated Interbank FX", "GBP/USD", "GBPUSD=X", 5, "pips", 0.0001, 10.0, "Standard Lots", 0.9, 14.0, 50.0, 2.0, "Twelve Data interbank FX."),
-    "XAUUSD": AssetSpec("XAUUSD", "Commodities", "Spot Gold / CME Regulated", "XAU/USD", "GC=F", 2, "pts ($1)", 1.0, 100.0, "Standard Lots (100 oz)", 0.25, 5.0, 26.0, 0.8, "Twelve Data Spot Gold."),
-    "USOIL": AssetSpec("USOIL", "Commodities", "Spot WTI / NYMEX Regulated", "WTI/USD", "CL=F", 2, "ticks ($0.01)", 0.01, 10.0, "Standard Lots (1000 bbl)", 3.0, 28.0, 130.0, 3.0, "Twelve Data Spot WTI."),
-    "DE30": AssetSpec("DE30", "Indices", "Xetra / Frankfurt Regulated DAX", None, "^GDAXI", 1, "index pts", 1.0, 25.0, "Contracts", 1.2, 22.0, 100.0, 2.5, "Yahoo Xetra Cash DAX."),
-}
 
 def validate_regulated_market(symbol: str) -> Tuple[bool, str]:
     cleaned = symbol.strip().upper()
@@ -66,7 +68,7 @@ def validate_regulated_market(symbol: str) -> Tuple[bool, str]:
     return True, "APPROVED: " + ASSET_SPECS[cleaned].symbol
 
 # ---------------------------------------------------------------------------
-# 2. ADAPTIVE BRAIN & FIXED NEWS ENGINE
+# 2. ADAPTIVE BRAIN & NEWS ENGINE
 # ---------------------------------------------------------------------------
 _NEWS_CACHE = {"ts": 0.0, "result": (False, "News check not run yet")}
 
@@ -90,17 +92,12 @@ def get_current_session() -> str:
     return "OFF_SESSION"
 
 def check_news_blackout(api_key: str) -> Tuple[bool, str]:
-    """
-    Fixed News Engine: Uses a public ForexFactory calendar proxy or fallback.
-    Does NOT rely on Twelve Data API key for news to avoid 404 errors.
-    """
     now_ts = time.time()
     if now_ts - _NEWS_CACHE["ts"] < 300: return _NEWS_CACHE["result"]
-    
+    if not api_key:
+        res = (False, "News check off - no API key"); _NEWS_CACHE.update({"ts": now_ts, "result": res}); return res
     try:
-        # Using a public ForexFactory calendar JSON endpoint (no key required)
-        # Note: In production, you might want to host a small proxy for this, 
-        # but for now we use a direct public feed or simulate if blocked.
+        # Using ForexFactory public feed as primary (more reliable than TD news endpoint on free tier)
         url = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=5) as resp:
@@ -108,14 +105,10 @@ def check_news_blackout(api_key: str) -> Tuple[bool, str]:
         
         now = datetime.now(timezone.utc)
         for ev in data:
-            # Filter for high impact (Red folder)
             if ev.get("impact") != "High": continue
-            
             try:
-                # Parse date like "2023-10-27T12:30:00-04:00"
                 date_str = ev.get("date", "")
                 if not date_str: continue
-                # Simple parsing for ISO format
                 evt_time = datetime.fromisoformat(date_str.replace("Z", "+00:00"))
                 if evt_time.tzinfo is None: evt_time = evt_time.replace(tzinfo=timezone.utc)
             except: continue
@@ -129,7 +122,6 @@ def check_news_blackout(api_key: str) -> Tuple[bool, str]:
         
         res = (False, "News feed clear - no high impact events within 60 min")
     except Exception as e:
-        # If public feed fails, disable news check gracefully instead of crashing
         res = (False, "News feed unavailable - signals continue as normal")
     
     _NEWS_CACHE.update({"ts": now_ts, "result": res}); return res
@@ -288,28 +280,19 @@ def auto_register(journal, dataset, cap, risk, cd):
     save_trade_journal(journal); return new
 
 # ---------------------------------------------------------------------------
-# 4. FETCHERS
+# 4. TWELVE DATA FETCHER (EXCLUSIVE)
 # ---------------------------------------------------------------------------
 def _fmt(v, d): return format(v, ",." + str(d) + "f")
 def _get_key():
     try: return str(st.secrets.get("TWELVE_DATA_API_KEY", "")).strip()
     except: return ""
 
-def _fetch_yahoo(ticker, interval, rng):
-    url = "https://query1.finance.yahoo.com/v8/finance/chart/" + urllib.parse.quote(ticker) + "?interval=" + interval + "&range=" + rng
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=8) as resp:
-        data = json.loads(resp.read())
-    res = data["chart"]["result"][0]; ts = res.get("timestamp", []); q = res["indicators"]["quote"][0]
-    df = pd.DataFrame({"ts": pd.to_datetime(ts, unit="s", utc=True), "open": q["open"], "high": q["high"], "low": q["low"], "close": q["close"]}).dropna()
-    return df.set_index("ts").sort_index(), res.get("meta", {})
-
 def _fetch_td(sym, intv, size, key):
     url = "https://api.twelvedata.com/time_series?symbol=" + urllib.parse.quote(sym) + "&interval=" + intv + "&outputsize=" + str(size) + "&apikey=" + urllib.parse.quote(key)
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=10) as resp:
         data = json.loads(resp.read())
-    if "values" not in data: raise ValueError("No data")
+    if "values" not in data: raise ValueError("No data or API limit reached")
     df = pd.DataFrame({"ts": pd.to_datetime([v["datetime"] for v in data["values"]], utc=True), "open": [float(v["open"]) for v in data["values"]], "high": [float(v["high"]) for v in data["values"]], "low": [float(v["low"]) for v in data["values"]], "close": [float(v["close"]) for v in data["values"]]}).dropna()
     return df.set_index("ts").sort_index()
 
@@ -350,8 +333,8 @@ def _compute_levels(spec, bias, price, df3, atr):
     if is_buy: return le, round(le-dist, spec.decimals), round(le+dist*2, spec.decimals), round(le+dist*3.5, spec.decimals), zone
     else: return le, round(le+dist, spec.decimals), round(le-dist*2, spec.decimals), round(le-dist*3.5, spec.decimals), zone
 
-def _score(asset, df1h, df15, df3, meta, src):
-    spec = ASSET_SPECS[asset]; price = float(meta.get("regularMarketPrice") or df3["close"].iloc[-1])
+def _score(asset, df1h, df15, df3, src):
+    spec = ASSET_SPECS[asset]; price = float(df3["close"].iloc[-1]) # Use close price from TD
     e20 = float(_ema(df1h["close"], 20).iloc[-1]); e50 = float(_ema(df1h["close"], 50).iloc[-1])
     e200 = float(_ema(df1h["close"], 200).iloc[-1]) if len(df1h)>=200 else e50
     adx = round(_adx(df1h), 1); slope = e20 > float(_ema(df1h["close"], 20).iloc[-6])
@@ -367,24 +350,30 @@ def _score(asset, df1h, df15, df3, meta, src):
     bd = TimeframeBreakdown(s1h, s15, s3, "Trend", "Zone", "Trigger", zn)
     return MarketSnapshot(asset, bias, round(price, spec.decimals), le, sl, t1, t2, adx, rsi, bd, _now_utc_str(), src, "REGULAR", float(df3.iloc[-1]["high"]), float(df3.iloc[-1]["low"]), atr)
 
-@st.cache_data(ttl=60)
-def fetch_markets(key):
-    snaps = []; notes = []; td_c = 0
+@st.cache_data(ttl=60) # Cache for 60 seconds to respect API limits
+def fetch_markets_td(key):
+    snaps = []; notes = []; success_count = 0
+    if not key: return [], ["No API Key provided"], "NO KEY"
+    
     for asset, spec in ASSET_SPECS.items():
-        loaded = False
-        if key and spec.twelve_symbol:
-            try:
-                h = _fetch_td(spec.twelve_symbol, "1h", 220, key); m = _fetch_td(spec.twelve_symbol, "15min", 96, key); o = _fetch_td(spec.twelve_symbol, "1min", 180, key)
-                t = o.resample("3min").agg({"open":"first","high":"max","low":"min","close":"last"}).dropna()
-                if len(h)>=25 and len(m)>=20 and len(t)>=5: snaps.append(_score(asset, h, m, t, {}, "TWELVE DATA")); td_c+=1; loaded=True
-            except Exception as e: notes.append(asset+" TD fail: "+str(e))
-        if not loaded:
-            try:
-                h, meta = _fetch_yahoo(spec.yahoo_ticker, "1h", "1mo"); m, _ = _fetch_yahoo(spec.yahoo_ticker, "15m", "5d"); o, _ = _fetch_yahoo(spec.yahoo_ticker, "5m", "2d")
-                t = o.resample("3min").agg({"open":"first","high":"max","low":"min","close":"last"}).dropna()
-                if len(h)>=25 and len(m)>=20 and len(t)>=5: snaps.append(_score(asset, h, m, t, meta, "YAHOO"))
-            except Exception as e: notes.append(asset+" Yahoo fail: "+str(e))
-    summary = "TWELVE DATA + YAHOO" if td_c>=3 else ("HYBRID" if td_c>0 else "YAHOO")
+        if not spec.twelve_symbol: 
+            notes.append(asset + " has no Twelve Data symbol"); continue
+        try:
+            # Fetch 1H, 15M, 1M (resampled to 3M)
+            h = _fetch_td(spec.twelve_symbol, "1h", 220, key)
+            m = _fetch_td(spec.twelve_symbol, "15min", 96, key)
+            o = _fetch_td(spec.twelve_symbol, "1min", 180, key)
+            t = o.resample("3min").agg({"open":"first","high":"max","low":"min","close":"last"}).dropna()
+            
+            if len(h)>=25 and len(m)>=20 and len(t)>=5:
+                snaps.append(_score(asset, h, m, t, "TWELVE DATA"))
+                success_count += 1
+            else:
+                notes.append(asset + " insufficient data history")
+        except Exception as e:
+            notes.append(asset + " fetch failed: " + str(e))
+            
+    summary = "TWELVE DATA LIVE (" + str(success_count) + "/5)" if success_count > 0 else "TD FAILED"
     return snaps, notes, summary
 
 def get_mock(tick=0):
@@ -465,7 +454,9 @@ def main():
     inject_css()
     journal = load_trade_journal()
     key = _get_key() or str(st.session_state.get("td_key", "")).strip()
-    live, notes, banner = fetch_markets(key)
+    
+    # Fetch Data (Cached for 60s)
+    live, notes, banner = fetch_markets_td(key)
     using_live = len(live) > 0
     
     if "mode" not in st.session_state: st.session_state["mode"] = "Live" if using_live else "Mock"
@@ -477,7 +468,6 @@ def main():
     if "cd" not in st.session_state: st.session_state["cd"] = 15
     if "sel" not in st.session_state: st.session_state["sel"] = dataset[0].asset if dataset else "EUR/USD"
 
-    # NEWS CHECK (FIXED)
     news_bl, news_msg = check_news_blackout(key)
     if news_bl: new_trades = []; sync_and_learn(journal, snaps_map); save_trade_journal(journal)
     else: new_trades = auto_register(journal, dataset, st.session_state["cap"], st.session_state["risk"]/100, st.session_state["cd"])
@@ -486,12 +476,12 @@ def main():
     if news_bl: st.markdown('<div class="alert-red"><strong>'+html.escape(news_msg)+'</strong></div>', unsafe_allow_html=True)
     else: st.markdown('<div class="alert-neutral">'+html.escape(news_msg)+'</div>', unsafe_allow_html=True)
 
-    st.markdown('<div class="hero-header"><div style="color:#EF4444;font-size:.7rem;font-weight:800;text-transform:uppercase;">'+html.escape(banner)+'</div><h1 class="hero-title">Adaptive Signal Desk</h1><div style="color:#94A3B8;font-size:.8rem;margin-top:.3rem;">3-TF Limits | News Brain | ATR-Capped SL | <= 2% Risk</div></div>', unsafe_allow_html=True)
+    st.markdown('<div class="hero-header"><div style="color:#EF4444;font-size:.7rem;font-weight:800;text-transform:uppercase;">'+html.escape(banner)+'</div><h1 class="hero-title">Adaptive Signal Desk</h1><div style="color:#94A3B8;font-size:.8rem;margin-top:.3rem;">3-TF Limits | Twelve Data Exclusive | News Brain | <= 2% Risk</div></div>', unsafe_allow_html=True)
 
     c1, c2 = st.columns(2)
     with c1:
         if st.button("Scan / Step", type="primary", key="scan", **_skw(st.button)):
-            if st.session_state["mode"]=="Live": fetch_markets.clear()
+            if st.session_state["mode"]=="Live": fetch_markets_td.clear() # Clear cache to force refresh
             st.session_state["tick"] = st.session_state.get("tick", 0) + 1; st.rerun()
     with c2:
         cats = ["All", "Forex", "Commodities", "Indices"]
@@ -506,7 +496,11 @@ def main():
             mode = st.selectbox("Mode", ["Live", "Mock"], index=0 if st.session_state["mode"]=="Live" else 1)
             if mode != st.session_state["mode"]: st.session_state["mode"] = mode; st.rerun()
         with m2: st.session_state["cd"] = st.selectbox("Cooldown (min)", [5, 15, 30, 60], index=1)
-        if not _get_key(): st.text_input("Twelve Data Key", type="password", key="td_key")
+        if not _get_key(): st.text_input("Twelve Data Key (Required)", type="password", key="td_key")
+
+    if notes:
+        with st.expander("Feed Status Notes (" + str(len(notes)) + ")", expanded=False):
+            for n in notes: st.write("- " + n)
 
     filtered = [s for s in dataset if filt=="All" or s.spec.category.startswith(filt[:3])]
     qualified = sorted([s for s in filtered if s.scoring.all_3_tfs_aligned and s.scoring.total_score >= get_brain_gate(s.asset)], key=lambda x: x.scoring.total_score, reverse=True)
