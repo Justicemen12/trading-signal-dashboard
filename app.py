@@ -1,8 +1,7 @@
 # -*- coding: ascii -*-
 """
-Regulated Market Trading Signal Dashboard - Core 3 Edition (EUR/USD, GBP/USD, XAUUSD)
-Optimized for Free Twelve Data API (Prevents HTTP 429 Errors)
-Features: Adaptive Brain + News Blackout + ATR-Capped SL + Timestamps
+Regulated Market Trading Signal Dashboard - Core 3 Edition (Fixed)
+Markets: EUR/USD, GBP/USD, XAUUSD (Optimized for Free API Limits)
 """
 from __future__ import annotations
 import html
@@ -32,8 +31,6 @@ NEWS_WINDOW_MIN = 60
 DISCLAIMER_TEXT = "For educational purposes on regulated markets only. No synthetic or OTC pairs."
 JOURNAL_FILE = Path(__file__).with_name("trade_journal.json")
 MEMORY_FILE = Path(__file__).with_name("adaptive_memory.json")
-
-# RATE LIMITING: Wait 8 seconds between assets to stay under 8 req/min limit
 FETCH_DELAY_SECONDS = 8 
 
 FORBIDDEN_KEYWORDS = (
@@ -59,7 +56,6 @@ ASSET_SPECS: Dict[str, AssetSpec] = {
     "EUR/USD": AssetSpec("EUR/USD", "Major Forex", "Regulated Interbank FX", "EUR/USD", "EURUSD=X", 5, "pips", 0.0001, 10.0, "Standard Lots", 0.6, 12.0, 45.0, 1.5, "Twelve Data Spot FX."),
     "GBP/USD": AssetSpec("GBP/USD", "Major Forex", "Regulated Interbank FX", "GBP/USD", "GBPUSD=X", 5, "pips", 0.0001, 10.0, "Standard Lots", 0.9, 14.0, 50.0, 2.0, "Twelve Data Spot FX."),
     "XAUUSD": AssetSpec("XAUUSD", "Commodities", "Spot Gold / CME Regulated", "XAU/USD", "GC=F", 2, "pts ($1)", 1.0, 100.0, "Standard Lots (100 oz)", 0.25, 5.0, 26.0, 0.8, "Twelve Data Spot Gold."),
-    # USOIL and DE30 removed to prevent API Rate Limiting (429 Errors) on Free Tier
 }
 
 def validate_regulated_market(symbol: str) -> Tuple[bool, str]:
@@ -345,36 +341,27 @@ def _score(asset, df1h, df15, df3, src):
     bd = TimeframeBreakdown(s1h, s15, s3, "Trend", "Zone", "Trigger", zn)
     return MarketSnapshot(asset, bias, round(price, spec.decimals), le, sl, t1, t2, adx, rsi, bd, _now_utc_str(), src, "REGULAR", float(df3.iloc[-1]["high"]), float(df3.iloc[-1]["low"]), atr)
 
-# SEQUENTIAL FETCHER WITH DELAY
 def fetch_all_assets_slow(key):
     snaps = []; notes = []
     if not key: return [], ["No API Key"]
-    
     assets_list = list(ASSET_SPECS.items())
     progress_bar = st.progress(0, text="Scanning Core 3 Markets...")
-    
     for i, (asset, spec) in enumerate(assets_list):
         if not spec.twelve_symbol: continue
         try:
             pct = int((i / len(assets_list)) * 100)
             progress_bar.progress(pct, text="Fetching " + asset + "...")
-            
             h = _fetch_td(spec.twelve_symbol, "1h", 220, key)
             m = _fetch_td(spec.twelve_symbol, "15min", 96, key)
             o = _fetch_td(spec.twelve_symbol, "1min", 180, key)
             t = o.resample("3min").agg({"open":"first","high":"max","low":"min","close":"last"}).dropna()
-            
             if len(h)>=25 and len(m)>=20 and len(t)>=5:
                 snaps.append(_score(asset, h, m, t, "TWELVE DATA"))
             else: notes.append(asset + " insufficient data")
-            
-            if i < len(assets_list) - 1:
-                time.sleep(FETCH_DELAY_SECONDS)
-                
+            if i < len(assets_list) - 1: time.sleep(FETCH_DELAY_SECONDS)
         except Exception as e:
             notes.append(asset + " fail: " + str(e))
             if "429" in str(e): time.sleep(20)
-            
     progress_bar.empty()
     return snaps, notes
 
@@ -440,10 +427,18 @@ def render_card(snap, risk, sel, tracked, lock):
     st.markdown('<div class="signal-card'+cls+'"><div class="card-top"><div><div class="asset-title">'+html.escape(snap.asset)+'</div><div class="asset-meta">'+html.escape(spec.category)+' | '+html.escape(snap.feed_source)+' | Generated: '+html.escape(snap.timestamp_utc)+'</div></div><div class="badges"><span class="'+bcls+'">'+arr+'</span><span style="background:rgba(220,38,38,.2);color:#FECACA;padding:.2rem .6rem;border-radius:99px;font-size:.75rem;font-weight:800;">SCORE '+str(sc.total_score)+'/100</span></div></div><div style="background:rgba(220,38,38,.1);border:1px dashed #EF4444;border-radius:9px;padding:.4rem .6rem;margin-bottom:.7rem;font-size:.75rem;color:#FECACA;display:flex;justify-content:space-between;"><span>'+(html.escape(lock) if tracked else '3-TF Limit: '+html.escape(snap.limit_proximity_label()))+'</span><span>R:R 1:'+format(snap.rr_tp1, ".1f")+' / 1:'+format(snap.rr_tp2, ".1f")+'</span></div><div class="price-grid"><div class="price-cell"><div class="kpi-label">Entry</div><div class="price-val">'+_fmt(snap.limit_entry, spec.decimals)+'</div></div><div class="price-cell" style="border-color:rgba(220,38,38,.5);background:rgba(220,38,38,.08);"><div class="kpi-label">Stop Loss</div><div class="price-val">'+_fmt(snap.stop_loss, spec.decimals)+'</div><div style="color:#FCA5A5;font-size:.7rem;"><= 2% Risk</div></div><div class="price-cell"><div class="kpi-label">TP1</div><div class="price-val">'+_fmt(snap.tp1, spec.decimals)+'</div></div><div class="price-cell"><div class="kpi-label">TP2</div><div class="price-val">'+_fmt(snap.tp2, spec.decimals)+'</div></div></div><div style="width:100%;height:8px;background:#232833;border-radius:99px;overflow:hidden;margin:.2rem 0;"><div style="height:100%;width:'+str(sc.total_score)+'%;background:linear-gradient(90deg,#991B1B,#DC2626,#EF4444);"></div></div><div style="display:flex;gap:.3rem;flex-wrap:wrap;margin-top:.5rem;"><div style="background:#1B202A;border:1px solid #2C3342;padding:.2rem .5rem;border-radius:7px;font-size:.7rem;">1H: <span style="color:#F87171;font-weight:800;">'+str(sc.score_1h)+'/50</span></div><div style="background:#1B202A;border:1px solid #2C3342;padding:.2rem .5rem;border-radius:7px;font-size:.7rem;">15M: <span style="color:#F87171;font-weight:800;">'+str(sc.score_15m)+'/30</span></div><div style="background:#1B202A;border:1px solid #2C3342;padding:.2rem .5rem;border-radius:7px;font-size:.7rem;">3M: <span style="color:#F87171;font-weight:800;">'+str(sc.score_3m)+'/20</span></div></div></div>', unsafe_allow_html=True)
 
 def render_trade(t, idx):
-    spec = ASSET_SPECS[t["asset"]]; status = t.get("status", "ACTIVE")
+    # SAFETY CHECK: If asset was removed (e.g. DE30), use defaults to prevent crash
+    asset_name = t["asset"]
+    if asset_name in ASSET_SPECS:
+        spec = ASSET_SPECS[asset_name]
+    else:
+        # Fallback spec for legacy trades
+        spec = AssetSpec(asset_name, "Legacy", "Removed", None, "", 2, "pts", 1.0, 10.0, "Lots", 0, 0, 0, 0, "Asset removed from active scanning.")
+    
+    status = t.get("status", "ACTIVE")
     cls = " opacity:.5;" if status not in ("PENDING LIMIT", "ACTIVE") else ""
     bcls = "badge-buy" if t["bias"]=="BUY" else "badge-sell"
-    st.markdown('<div style="background:#13161C;border:1px solid #282F3C;border-left:4px solid #DC2626;border-radius:12px;padding:.8rem;margin-bottom:.6rem;'+cls+'"><div class="card-top"><div><div class="asset-title" style="font-size:1rem;">'+html.escape(t["asset"])+' #'+str(idx)+'</div><div class="asset-meta">'+html.escape(t.get("feed_source",""))+' | Generated: '+html.escape(t.get("created_at_utc",""))+' | Score '+str(t.get("confidence_score",0))+'/100</div></div><div class="badges"><span class="'+bcls+'">'+html.escape(t.get("order_type",""))+'</span><span style="background:rgba(220,38,38,.2);color:#FECACA;padding:.2rem .6rem;border-radius:99px;font-size:.75rem;">'+html.escape(status)+'</span></div></div><div style="display:flex;gap:.4rem;flex-wrap:wrap;margin:.5rem 0;"><span style="font-size:.7rem;font-weight:800;padding:.2rem .5rem;border-radius:7px;border:1px solid #2E3545;background:'+( "#DC2626" if t.get("limit_filled") else "#181C24")+';color:'+( "#FFF" if t.get("limit_filled") else "#94A3B8")+';">'+("[FILLED]" if t.get("limit_filled") else "[PENDING]")+'</span><span style="font-size:.7rem;font-weight:800;padding:.2rem .5rem;border-radius:7px;border:1px solid #2E3545;background:'+( "#DC2626" if t.get("tp1_hit") else "#181C24")+';color:'+( "#FFF" if t.get("tp1_hit") else "#94A3B8")+';">'+("[TP1]" if t.get("tp1_hit") else "[TP1]")+'</span><span style="font-size:.7rem;font-weight:800;padding:.2rem .5rem;border-radius:7px;border:1px solid #2E3545;background:'+( "#DC2626" if t.get("tp2_hit") else "#181C24")+';color:'+( "#FFF" if t.get("tp2_hit") else "#94A3B8")+';">'+("[TP2]" if t.get("tp2_hit") else "[TP2]")+'</span><span style="font-size:.7rem;font-weight:800;padding:.2rem .5rem;border-radius:7px;border:1px solid #2E3545;background:'+( "#2D1215" if t.get("sl_hit") else "#181C24")+';color:'+( "#FCA5A5" if t.get("sl_hit") else "#94A3B8")+';">'+("[SL]" if t.get("sl_hit") else "[SAFE]")+'</span></div></div>', unsafe_allow_html=True)
+    st.markdown('<div style="background:#13161C;border:1px solid #282F3C;border-left:4px solid #DC2626;border-radius:12px;padding:.8rem;margin-bottom:.6rem;'+cls+'"><div class="card-top"><div><div class="asset-title" style="font-size:1rem;">'+html.escape(asset_name)+' #'+str(idx)+'</div><div class="asset-meta">'+html.escape(t.get("feed_source",""))+' | Generated: '+html.escape(t.get("created_at_utc",""))+' | Score '+str(t.get("confidence_score",0))+'/100</div></div><div class="badges"><span class="'+bcls+'">'+html.escape(t.get("order_type",""))+'</span><span style="background:rgba(220,38,38,.2);color:#FECACA;padding:.2rem .6rem;border-radius:99px;font-size:.75rem;">'+html.escape(status)+'</span></div></div><div style="display:flex;gap:.4rem;flex-wrap:wrap;margin:.5rem 0;"><span style="font-size:.7rem;font-weight:800;padding:.2rem .5rem;border-radius:7px;border:1px solid #2E3545;background:'+( "#DC2626" if t.get("limit_filled") else "#181C24")+';color:'+( "#FFF" if t.get("limit_filled") else "#94A3B8")+';">'+("[FILLED]" if t.get("limit_filled") else "[PENDING]")+'</span><span style="font-size:.7rem;font-weight:800;padding:.2rem .5rem;border-radius:7px;border:1px solid #2E3545;background:'+( "#DC2626" if t.get("tp1_hit") else "#181C24")+';color:'+( "#FFF" if t.get("tp1_hit") else "#94A3B8")+';">'+("[TP1]" if t.get("tp1_hit") else "[TP1]")+'</span><span style="font-size:.7rem;font-weight:800;padding:.2rem .5rem;border-radius:7px;border:1px solid #2E3545;background:'+( "#DC2626" if t.get("tp2_hit") else "#181C24")+';color:'+( "#FFF" if t.get("tp2_hit") else "#94A3B8")+';">'+("[TP2]" if t.get("tp2_hit") else "[TP2]")+'</span><span style="font-size:.7rem;font-weight:800;padding:.2rem .5rem;border-radius:7px;border:1px solid #2E3545;background:'+( "#2D1215" if t.get("sl_hit") else "#181C24")+';color:'+( "#FCA5A5" if t.get("sl_hit") else "#94A3B8")+';">'+("[SL]" if t.get("sl_hit") else "[SAFE]")+'</span></div></div>', unsafe_allow_html=True)
 
 def audio_player(txt):
     j = json.dumps(txt)
