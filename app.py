@@ -1,8 +1,8 @@
 # -*- coding: ascii -*-
 """
-Regulated Market Trading Signal Dashboard - Twelve Data Exclusive + Adaptive Brain
+Regulated Market Trading Signal Dashboard - Rate-Limited Twelve Data Engine
 Markets: EUR/USD, GBP/USD, XAUUSD, USOIL, DE30
-Features: News Blackout + Adaptive Gate + ATR-Capped SL + Timestamps
+Fix: Sequential fetching with 12s delay to prevent HTTP 429 errors.
 """
 from __future__ import annotations
 import html
@@ -33,6 +33,9 @@ DISCLAIMER_TEXT = "For educational purposes on regulated markets only. No synthe
 JOURNAL_FILE = Path(__file__).with_name("trade_journal.json")
 MEMORY_FILE = Path(__file__).with_name("adaptive_memory.json")
 
+# RATE LIMITING SETTINGS
+FETCH_DELAY_SECONDS = 12  # Wait 12s between assets to stay under 8 req/min
+
 FORBIDDEN_KEYWORDS = (
     "OTC ", "SYNTHETIC ", "VOLATILITY ", "BOOM ", "CRASH ",
     "STEP INDEX ", "JUMP ", "R_10 ", "R_25 ", "R_50 ", "R_75 ", "R_100 ", "DERIV ", "BINARY ",
@@ -42,26 +45,12 @@ SESSION_WINDOWS = {
     "ASIAN": (0, 8), "LONDON": (7, 16), "NY": (12, 21), "LDN_NY_OVERLAP": (12, 16),
 }
 
-# ---------------------------------------------------------------------------
-# 2. ASSET SPECS (CLASS RESTORED)
-# ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class AssetSpec:
-    symbol: str
-    category: str
-    venue: str
-    twelve_symbol: Optional[str]
-    yahoo_ticker: str
-    decimals: int
-    point_label: str
-    point_size: float
-    default_point_value: float
-    lot_label: str
-    spread_pts: float
-    min_sl_pts: float
-    max_sl_pts: float
-    sniper_buffer_pts: float
-    mt5_basis_note: str
+    symbol: str; category: str; venue: str; twelve_symbol: Optional[str]
+    yahoo_ticker: str; decimals: int; point_label: str; point_size: float
+    default_point_value: float; lot_label: str; spread_pts: float
+    min_sl_pts: float; max_sl_pts: float; sniper_buffer_pts: float; mt5_basis_note: str
 
 ASSET_SPECS: Dict[str, AssetSpec] = {
     "EUR/USD": AssetSpec("EUR/USD", "Major Forex", "Regulated Interbank FX", "EUR/USD", "EURUSD=X", 5, "pips", 0.0001, 10.0, "Standard Lots", 0.6, 12.0, 45.0, 1.5, "Twelve Data Spot FX."),
@@ -80,7 +69,7 @@ def validate_regulated_market(symbol: str) -> Tuple[bool, str]:
     return True, "APPROVED: " + ASSET_SPECS[cleaned].symbol
 
 # ---------------------------------------------------------------------------
-# 3. ADAPTIVE BRAIN & NEWS ENGINE
+# 2. ADAPTIVE BRAIN & NEWS
 # ---------------------------------------------------------------------------
 _NEWS_CACHE = {"ts": 0.0, "result": (False, "News check not run yet")}
 
@@ -146,7 +135,7 @@ def brain_on_win(asset: str):
     save_brain_memory(mem)
 
 # ---------------------------------------------------------------------------
-# 4. DATA MODELS
+# 3. DATA MODELS
 # ---------------------------------------------------------------------------
 @dataclass
 class TimeframeBreakdown:
@@ -284,7 +273,7 @@ def auto_register(journal, dataset, cap, risk, cd):
     save_trade_journal(journal); return new
 
 # ---------------------------------------------------------------------------
-# 5. TWELVE DATA FETCHER (EXCLUSIVE)
+# 4. FETCHERS (RATE LIMITED)
 # ---------------------------------------------------------------------------
 def _fmt(v, d): return format(v, ",." + str(d) + "f")
 def _get_key():
@@ -354,24 +343,48 @@ def _score(asset, df1h, df15, df3, src):
     bd = TimeframeBreakdown(s1h, s15, s3, "Trend", "Zone", "Trigger", zn)
     return MarketSnapshot(asset, bias, round(price, spec.decimals), le, sl, t1, t2, adx, rsi, bd, _now_utc_str(), src, "REGULAR", float(df3.iloc[-1]["high"]), float(df3.iloc[-1]["low"]), atr)
 
-@st.cache_data(ttl=60)
-def fetch_markets_td(key):
-    snaps = []; notes = []; success_count = 0
-    if not key: return [], ["No API Key provided"], "NO KEY"
-    for asset, spec in ASSET_SPECS.items():
+# THIS IS THE KEY FIX: Sequential fetching with delay
+def fetch_all_assets_slow(key):
+    snaps = []; notes = []
+    if not key: return [], ["No API Key"]
+    
+    assets_list = list(ASSET_SPECS.items())
+    progress_bar = st.progress(0, text="Scanning markets (Rate Limited)...")
+    
+    for i, (asset, spec) in enumerate(assets_list):
         if not spec.twelve_symbol: continue
         try:
+            # Update progress
+            pct = int((i / len(assets_list)) * 100)
+            progress_bar.progress(pct, text=f"Fetching {asset}... ({i+1}/{len(assets_list)})")
+            
             h = _fetch_td(spec.twelve_symbol, "1h", 220, key)
             m = _fetch_td(spec.twelve_symbol, "15min", 96, key)
             o = _fetch_td(spec.twelve_symbol, "1min", 180, key)
             t = o.resample("3min").agg({"open":"first","high":"max","low":"min","close":"last"}).dropna()
+            
             if len(h)>=25 and len(m)>=20 and len(t)>=5:
                 snaps.append(_score(asset, h, m, t, "TWELVE DATA"))
-                success_count += 1
             else: notes.append(asset + " insufficient data")
-        except Exception as e: notes.append(asset + " fail: " + str(e))
-    summary = "TWELVE DATA LIVE (" + str(success_count) + "/5)" if success_count > 0 else "TD FAILED"
-    return snaps, notes, summary
+            
+            # WAIT 12 SECONDS before next asset (unless it's the last one)
+            if i < len(assets_list) - 1:
+                time.sleep(FETCH_DELAY_SECONDS)
+                
+        except Exception as e:
+            notes.append(asset + " fail: " + str(e))
+            # If we hit 429, wait even longer
+            if "429" in str(e):
+                time.sleep(30)
+                
+    progress_bar.empty()
+    return snaps, notes
+
+@st.cache_data(ttl=60)
+def fetch_markets_cached(key):
+    # This function is cached for 60 seconds.
+    # Inside, we call the slow fetcher.
+    return fetch_all_assets_slow(key)
 
 def get_mock(tick=0):
     now = _now_utc_str(); step = tick % 4
@@ -393,7 +406,7 @@ def build_rationale(snap, risk):
     return "Standing aside on "+snap.asset+". Score: "+str(sc.total_score)+". "+sc.alignment_summary+"."
 
 # ---------------------------------------------------------------------------
-# 6. UI & CSS
+# 5. UI & CSS
 # ---------------------------------------------------------------------------
 def _skw(f): return {"width": "stretch"} if "width" in inspect.signature(f).parameters else {"use_container_width": True}
 
@@ -444,14 +457,16 @@ def audio_player(txt):
     components.html(h, height=50)
 
 # ---------------------------------------------------------------------------
-# 7. MAIN
+# 6. MAIN
 # ---------------------------------------------------------------------------
 def main():
     st.set_page_config(page_title="Signal Desk", layout="centered", initial_sidebar_state="collapsed")
     inject_css()
     journal = load_trade_journal()
     key = _get_key() or str(st.session_state.get("td_key", "")).strip()
-    live, notes, banner = fetch_markets_td(key)
+    
+    # Use the cached, rate-limited fetcher
+    live, notes = fetch_markets_cached(key)
     using_live = len(live) > 0
     
     if "mode" not in st.session_state: st.session_state["mode"] = "Live" if using_live else "Mock"
@@ -471,12 +486,13 @@ def main():
     if news_bl: st.markdown('<div class="alert-red"><strong>'+html.escape(news_msg)+'</strong></div>', unsafe_allow_html=True)
     else: st.markdown('<div class="alert-neutral">'+html.escape(news_msg)+'</div>', unsafe_allow_html=True)
 
-    st.markdown('<div class="hero-header"><div style="color:#EF4444;font-size:.7rem;font-weight:800;text-transform:uppercase;">'+html.escape(banner)+'</div><h1 class="hero-title">Adaptive Signal Desk</h1><div style="color:#94A3B8;font-size:.8rem;margin-top:.3rem;">3-TF Limits | Twelve Data Exclusive | News Brain | <= 2% Risk</div></div>', unsafe_allow_html=True)
+    banner = "TWELVE DATA (RATE LIMITED)" if using_live else "DEMO MODE"
+    st.markdown('<div class="hero-header"><div style="color:#EF4444;font-size:.7rem;font-weight:800;text-transform:uppercase;">'+html.escape(banner)+'</div><h1 class="hero-title">Adaptive Signal Desk</h1><div style="color:#94A3B8;font-size:.8rem;margin-top:.3rem;">3-TF Limits | News Brain | ATR-Capped SL | <= 2% Risk</div></div>', unsafe_allow_html=True)
 
     c1, c2 = st.columns(2)
     with c1:
         if st.button("Scan / Step", type="primary", key="scan", **_skw(st.button)):
-            if st.session_state["mode"]=="Live": fetch_markets_td.clear()
+            if st.session_state["mode"]=="Live": fetch_markets_cached.clear()
             st.session_state["tick"] = st.session_state.get("tick", 0) + 1; st.rerun()
     with c2:
         cats = ["All", "Forex", "Commodities", "Indices"]
